@@ -52,11 +52,16 @@ pub(crate) async fn run(
         crate::container::sweep_doctor(&worker.config.execution.docker_binary).await;
     }
     worker.restore_pending().await;
+    let mut last_restore = std::time::Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if worker.cancel.is_cancelled() {
             break;
+        }
+        if last_restore.elapsed() >= Duration::from_secs(30) {
+            worker.restore_pending().await;
+            last_restore = std::time::Instant::now();
         }
         worker.apply_controls().await;
         worker.flush_report_placeholders().await;
@@ -108,11 +113,7 @@ impl Worker {
         };
         let mut state = self.state.lock().expect("Doctor state poisoned");
         for finding in findings {
-            let source = match finding.source.as_str() {
-                "report" => ProblemSource::Report,
-                "acp_log" => ProblemSource::AcpLog,
-                _ => ProblemSource::DaemonLog,
-            };
+            let source = ProblemSource::from_api_str(&finding.source);
             let log_id = state.allocate_log_id();
             let mut problem = QueuedProblem::new(
                 source,
@@ -124,11 +125,12 @@ impl Worker {
                 log_id,
             );
             problem.fingerprint = finding.fingerprint;
+            problem.finding_id = finding.id;
             problem.occurrences = finding.occurrences.max(1);
             problem.remediation_round = finding.remediation_round;
             problem.placeholder_created = true;
             problem.evidence = finding.evidence;
-            state.enqueue(problem, &self.config.doctor, Utc::now());
+            state.restore(problem, &self.config.doctor, Utc::now());
         }
         if let Err(error) = self.persist(&state) {
             tracing::warn!(target: "remoter_agent::doctor", %error, "could not persist restored Doctor queue");
@@ -163,7 +165,7 @@ impl Worker {
         for problem in reports {
             let body = model::placeholder_body(&problem, None);
             match self.client.put_diagnostic_finding(&problem.fingerprint, &body).await {
-                Ok(_) => {
+                Ok(finding) => {
                     let mut state = self.state.lock().expect("Doctor state poisoned");
                     if let Some(problem) = state
                         .report_queue
@@ -171,6 +173,7 @@ impl Worker {
                         .find(|queued| queued.fingerprint == problem.fingerprint)
                     {
                         problem.placeholder_created = true;
+                        problem.finding_id = finding.id;
                     }
                     let _ = self.persist(&state);
                 }
@@ -220,12 +223,7 @@ impl Worker {
             self.blocked_finding(&reason).await;
             if problem.source == ProblemSource::Report {
                 let body = model::placeholder_body(&problem, Some(&reason));
-                if self
-                    .client
-                    .put_diagnostic_finding(&problem.fingerprint, &body)
-                    .await
-                    .is_ok()
-                {
+                if let Ok(finding) = self.client.put_diagnostic_finding(&problem.fingerprint, &body).await {
                     let mut state = self.state.lock().expect("Doctor state poisoned");
                     if let Some(problem) = state
                         .report_queue
@@ -233,6 +231,7 @@ impl Worker {
                         .find(|queued| queued.fingerprint == problem.fingerprint)
                     {
                         problem.placeholder_created = true;
+                        problem.finding_id = finding.id;
                     }
                     let _ = self.persist(&state);
                 }
@@ -245,7 +244,10 @@ impl Worker {
         if problem.source == ProblemSource::Report && !problem.placeholder_created {
             let body = model::placeholder_body(&problem, None);
             match self.client.put_diagnostic_finding(&problem.fingerprint, &body).await {
-                Ok(_) => problem.placeholder_created = true,
+                Ok(finding) => {
+                    problem.placeholder_created = true;
+                    problem.finding_id = finding.id;
+                }
                 Err(error) => {
                     tracing::warn!(target: "remoter_agent::doctor", fingerprint = %problem.fingerprint, %error, "delaying report analysis until its placeholder is stored");
                     self.requeue(problem);
@@ -367,9 +369,11 @@ impl Worker {
     }
 
     async fn finish_analysis(&mut self, mut problem: QueuedProblem, response: AnalysisResponse) {
+        let existing_backend_finding =
+            problem.finding_id.is_some() || problem.placeholder_created || problem.pending_verification;
         problem.pending_verification = false;
         let outcome = match response.outcome {
-            AnalysisOutcome::NotImportant if problem.source.is_log() => {
+            AnalysisOutcome::NotImportant if problem.source.is_log() && !existing_backend_finding => {
                 self.complete(problem);
                 return;
             }
@@ -381,6 +385,7 @@ impl Worker {
         match self.client.put_diagnostic_finding(&problem.fingerprint, &body).await {
             Ok(finding) => {
                 self.comment_on_source(&problem, &finding).await;
+                problem.finding_id = finding.id;
                 problem.remediation_round = finding.remediation_round;
                 self.complete(problem);
             }
@@ -503,14 +508,18 @@ impl Worker {
         let (Some(action), Some(attempt)) = (claimed.action, claimed.attempt) else {
             return;
         };
-        if claimed.claim_token.is_empty() {
+        let Some(claim_token) = claimed.claim_token else {
             tracing::warn!(target: "remoter_agent::doctor", "claim-next returned an action without claimToken");
+            return;
+        };
+        if claim_token.is_empty() {
+            tracing::warn!(target: "remoter_agent::doctor", "claim-next returned an empty claimToken");
             return;
         }
         let Some(finding_id) = action.finding_id else {
             self.finish_attempt(
                 attempt.id,
-                &claimed.claim_token,
+                &claim_token,
                 DiagnosticAttemptFinish {
                     status: "failed".to_string(),
                     result_error: Some("claimed action has no findingId".to_string()),
@@ -520,20 +529,24 @@ impl Worker {
             .await;
             return;
         };
-        let finding = match self.client.diagnostic_finding_by_id(finding_id).await {
+        let Some(fingerprint) = self.finding_fingerprint(finding_id) else {
+            tracing::warn!(target: "remoter_agent::doctor", finding_id, "claimed finding has no locally persisted fingerprint");
+            return;
+        };
+        let finding = match self.client.diagnostic_finding(&fingerprint).await {
             Ok(finding) => finding,
             Err(error) => {
-                tracing::warn!(target: "remoter_agent::doctor", finding_id, %error, "could not load claimed Doctor finding");
+                tracing::warn!(target: "remoter_agent::doctor", finding_id, %fingerprint, %error, "could not load claimed Doctor finding");
                 return;
             }
         };
         match action.kind.as_str() {
-            "daemonOperation" => self.remediate(action, attempt, claimed.claim_token, finding).await,
-            "createTask" => self.create_task(action, attempt, claimed.claim_token, finding).await,
+            "daemonOperation" => self.remediate(action, attempt, claim_token, finding).await,
+            "createTask" => self.create_task(action, attempt, claim_token, finding).await,
             _ => {
                 self.finish_attempt(
                     attempt.id,
-                    &claimed.claim_token,
+                    &claim_token,
                     DiagnosticAttemptFinish {
                         status: "failed".to_string(),
                         result_error: Some("action is not executable by the daemon".to_string()),
@@ -543,6 +556,18 @@ impl Worker {
                 .await;
             }
         }
+    }
+
+    fn finding_fingerprint(&self, finding_id: i32) -> Option<String> {
+        let state = self.state.lock().expect("Doctor state poisoned");
+        state
+            .recent
+            .values()
+            .chain(state.report_queue.iter())
+            .chain(state.log_queue.iter())
+            .chain(state.active_call.iter().map(|active| &active.problem))
+            .find(|problem| problem.finding_id == Some(finding_id))
+            .map(|problem| problem.fingerprint.clone())
     }
 
     fn write_blocked_reason(&self) -> Option<&'static str> {
@@ -588,7 +613,7 @@ impl Worker {
             return;
         }
         let mut problem = self.problem_from_finding(&finding);
-        if action.round == 0 || action.round > self.config.doctor.max_remediation_rounds {
+        if !remediation_round_within_limit(action.round, self.config.doctor.max_remediation_rounds) {
             self.finish_attempt(
                 attempt_id,
                 &claim_token,
@@ -601,12 +626,7 @@ impl Worker {
             .await;
             return;
         }
-        if problem.source_task_id.is_some_and(|task_id| {
-            self.active_runs
-                .lock()
-                .expect("active runs poisoned")
-                .contains(&task_id)
-        }) {
+        if !self.active_runs.lock().expect("Doctor active runs poisoned").is_empty() {
             self.blocked_finding("conflicting_run").await;
             return;
         }
@@ -630,9 +650,7 @@ impl Worker {
         problem.pending_verification = true;
         let begin = {
             let active_runs = self.active_runs.lock().expect("Doctor active runs poisoned");
-            let conflicting = problem
-                .source_task_id
-                .is_some_and(|task_id| active_runs.contains(&task_id));
+            let conflicting = !active_runs.is_empty();
             let mut state = self.state.lock().expect("Doctor state poisoned");
             let begin = if conflicting {
                 BeginWrite::Blocked("conflicting_run".to_string())
@@ -679,7 +697,8 @@ impl Worker {
                 .unwrap_or(900)
                 .max(1),
         );
-        self.client
+        let initial_progress = self
+            .client
             .diagnostic_attempt_progress(
                 attempt_id,
                 &DiagnosticAttemptProgress {
@@ -693,8 +712,14 @@ impl Worker {
                     thinking: Some(self.config.doctor.analysis_thinking.clone()),
                 },
             )
-            .await
-            .ok();
+            .await;
+        if let Err(error) = initial_progress {
+            tracing::warn!(target: "remoter_agent::doctor", attempt_id, %error, "Doctor write lease could not be confirmed before sandbox launch");
+            self.end_write(WriteEnd::Unknown);
+            self.complete(problem);
+            self.blocked_finding("write_circuit_open").await;
+            return;
+        }
         let result = self
             .invoke_model(
                 &problem,
@@ -842,16 +867,13 @@ impl Worker {
         let mut state = self.state.lock().expect("Doctor state poisoned");
         if let Some(existing) = state.recent.get(&finding.fingerprint) {
             let mut problem = existing.clone();
+            problem.finding_id = finding.id.or(problem.finding_id);
             problem.occurrences = finding.occurrences.max(problem.occurrences);
             problem.remediation_round = finding.remediation_round;
             return problem;
         }
         let log_id = state.allocate_log_id();
-        let source = match finding.source.as_str() {
-            "report" => ProblemSource::Report,
-            "acp_log" => ProblemSource::AcpLog,
-            _ => ProblemSource::DaemonLog,
-        };
+        let source = ProblemSource::from_api_str(&finding.source);
         let mut problem = QueuedProblem::new(
             source,
             finding.title.clone(),
@@ -862,6 +884,7 @@ impl Worker {
             log_id,
         );
         problem.fingerprint = finding.fingerprint.clone();
+        problem.finding_id = finding.id;
         problem.evidence = finding.evidence.clone();
         problem.occurrences = finding.occurrences.max(1);
         problem.remediation_round = finding.remediation_round;
@@ -989,7 +1012,7 @@ impl Worker {
                                 thinking: None,
                             }).await;
                             if let Err(error) = progress_result
-                                && matches!(error.status, Some(reqwest::StatusCode::CONFLICT | reqwest::StatusCode::GONE))
+                                && matches!(error.status, Some(reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::CONFLICT | reqwest::StatusCode::GONE))
                             {
                                 break Err(RunFailure::new(
                                     DriverError::Stalled(format!("Doctor write lease was lost: {error}")),
@@ -1087,7 +1110,7 @@ impl Worker {
                 analysis_circuit: match state.analysis_circuit {
                     AnalysisCircuit::Closed => "closed",
                     AnalysisCircuit::Open => "open",
-                    AnalysisCircuit::HalfOpen => "half_open",
+                    AnalysisCircuit::HalfOpen => "halfOpen",
                 }
                 .to_string(),
                 write_circuit: match state.write_circuit {
@@ -1179,6 +1202,10 @@ fn blocked_reason(state: &DoctorState, config: &Config, now: DateTime<Utc>) -> O
     state.last_error.as_ref().map(|_| "state_error".to_string())
 }
 
+fn remediation_round_within_limit(round: u32, max_rounds: u32) -> bool {
+    round <= max_rounds
+}
+
 fn failure_class(error: &DriverError) -> FailureClass {
     match error {
         DriverError::Stalled(_) => FailureClass::Timeout,
@@ -1202,6 +1229,56 @@ fn failure_class(error: &DriverError) -> FailureClass {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[derive(Clone, Default)]
+    struct CountDriver(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl AgentDriver for CountDriver {
+        async fn run(&self, _spec: RunSpec) -> Result<RunOutcome, RunFailure> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(RunOutcome {
+                session_id: None,
+                text: String::new(),
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                model: None,
+                thinking: None,
+            })
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct ScriptedDriver {
+        outcomes: Arc<Mutex<std::collections::VecDeque<String>>>,
+        read_only_calls: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl ScriptedDriver {
+        fn new(outcomes: impl IntoIterator<Item = String>) -> Self {
+            Self {
+                outcomes: Arc::new(Mutex::new(outcomes.into_iter().collect())),
+                read_only_calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentDriver for ScriptedDriver {
+        async fn run(&self, spec: RunSpec) -> Result<RunOutcome, RunFailure> {
+            let read_only = spec.doctor.expect("Doctor run options").read_only;
+            self.read_only_calls.lock().unwrap().push(read_only);
+            let text = self.outcomes.lock().unwrap().pop_front().expect("scripted outcome");
+            Ok(RunOutcome {
+                session_id: Some("session-1".to_string()),
+                text,
+                input_tokens: Some(1),
+                output_tokens: Some(2),
+                model: None,
+                thinking: None,
+            })
+        }
+    }
 
     fn blocked_worker(
         dir: &Path,
@@ -1231,6 +1308,281 @@ mod tests {
             cancel: CancellationToken::new(),
         };
         (worker, state, active_runs)
+    }
+
+    #[tokio::test]
+    async fn needs_action_round_zero_write_and_read_only_verification_complete() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_json, method, path},
+        };
+
+        let server = MockServer::start().await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-e2e-{}", std::process::id()));
+        let source = dir.join("source");
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let toml = format!(
+            "api_url = \"{}\"\nworkspace_root = \"{}\"\n\n[execution]\nmode = \"bwrap\"\n\n[doctor]\nwrite_enabled = true\nsource_dir = \"{}\"\nallowed_write_roots = [\"{}\"]\ntriage_daily_token_budget = 100\nanalysis_daily_token_budget = 100\nremediation_daily_token_budget = 100\ndaily_write_round_budget = 1\n\n[driver]\nkind = \"stub\"",
+            server.uri(),
+            dir.display(),
+            source.display(),
+            scratch.display()
+        );
+        let config = Arc::new(Config::from_toml_str(&toml, Some("token".to_string())).unwrap());
+        let log_store = LogStore::new(&crate::config::LogsConfig {
+            dir: Some(dir.join("logs")),
+            retention_days: 7,
+        })
+        .unwrap();
+        let state = Arc::new(Mutex::new(DoctorState::default()));
+        let driver = ScriptedDriver::new([
+            "write completed".to_string(),
+            "{\"outcome\":\"resolved\",\"verificationEvidence\":\"cargo test passed\"}".to_string(),
+        ]);
+        let mut worker = Worker {
+            config,
+            client: RemoterClient::new(&server.uri(), "token", None),
+            driver: Arc::new(driver.clone()),
+            log_store,
+            state: state.clone(),
+            active_runs: Arc::new(Mutex::new(HashSet::new())),
+            path: dir.join("doctor-state.json"),
+            cancel: CancellationToken::new(),
+        };
+        let mut problem = QueuedProblem::new(
+            ProblemSource::Report,
+            "Build fails".to_string(),
+            "exit 1".to_string(),
+            None,
+            None,
+            Utc::now(),
+            -1,
+        );
+        problem.finding_id = Some(41);
+        let action = serde_json::json!({
+            "key": "repair",
+            "kind": "daemonOperation",
+            "title": "Repair build",
+            "objective": "Fix the build",
+            "proposedCommands": ["cargo test"],
+            "expectedOutcome": "Build passes",
+            "verificationPlan": "Run cargo test",
+            "risk": "low",
+            "writablePaths": [scratch.to_string_lossy()],
+            "timeoutSecs": 60
+        });
+        let needs_action = AnalysisResponse {
+            outcome: AnalysisOutcome::NeedsAction,
+            title: Some("Build failure".to_string()),
+            body: Some("Reproducible failure".to_string()),
+            resolution: None,
+            severity: Some("warning".to_string()),
+            actions: vec![action],
+            verification_evidence: None,
+        };
+        let finding_path = format!("/api/v1/agent/diagnostic-findings/{}", problem.fingerprint);
+        let needs_body = model::finding_body(&problem, "needsAction", Some(&needs_action));
+        Mock::given(method("PUT"))
+            .and(path(&finding_path))
+            .and(body_json(needs_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 41,
+                "fingerprint": problem.fingerprint,
+                "source": "report",
+                "status": "open"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        worker.finish_analysis(problem.clone(), needs_action).await;
+
+        Mock::given(method("POST"))
+            .and(path("/api/v1/agent/diagnostic-actions/claim-next"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "action": {
+                    "id": 31,
+                    "findingId": 41,
+                    "kind": "daemonOperation",
+                    "round": 0,
+                    "payload": {"objective": "proposed", "risk": "proposed-risk"},
+                    "approvedObjective": "Fix the build",
+                    "approvedRisk": "low",
+                    "approvedTimeoutSecs": 60,
+                    "approvedWritablePaths": [scratch.to_string_lossy()]
+                },
+                "attempt": {"id": 51, "actionId": 31, "attempt": 1, "status": "running"},
+                "claimToken": "lease-token",
+                "blockedReason": null
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(&finding_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 41,
+                "fingerprint": problem.fingerprint,
+                "source": "report",
+                "status": "open",
+                "title": "Build failure",
+                "sourceExcerpt": "exit 1",
+                "occurrences": 1
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/agent/diagnostic-attempts/51/progress"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/agent/diagnostic-attempts/51/finish"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let resolved = AnalysisResponse {
+            outcome: AnalysisOutcome::Resolved,
+            title: None,
+            body: None,
+            resolution: None,
+            severity: None,
+            actions: Vec::new(),
+            verification_evidence: Some(serde_json::json!("cargo test passed")),
+        };
+        let resolved_body = model::finding_body(&problem, "resolved", Some(&resolved));
+        Mock::given(method("PUT"))
+            .and(path(&finding_path))
+            .and(body_json(resolved_body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 41,
+                "fingerprint": problem.fingerprint,
+                "source": "report",
+                "status": "resolved"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        worker.process_next_write().await;
+        assert_eq!(driver.read_only_calls.lock().unwrap().as_slice(), [false, true]);
+        let state = state.lock().unwrap();
+        assert_eq!(state.write_circuit, WriteCircuit::Closed);
+        assert!(state.active_write.is_none());
+        assert!(state.active_call.is_none());
+        assert_eq!(state.write_rounds_used, 1);
+        assert_eq!(state.remediation_tokens_used, 3);
+        assert_eq!(state.analysis_tokens_used, 3);
+        assert!(!state.recent[&problem.fingerprint].pending_verification);
+        drop(state);
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn round_zero_opens_circuit_before_sandbox_when_lease_is_not_found() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/agent/diagnostic-attempts/51/progress"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fingerprint": "blocked"
+            })))
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-lease-{}", std::process::id()));
+        let source = dir.join("source");
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let toml = format!(
+            "api_url = \"{}\"\nworkspace_root = \"{}\"\n\n[execution]\nmode = \"bwrap\"\n\n[doctor]\nwrite_enabled = true\nsource_dir = \"{}\"\nallowed_write_roots = [\"{}\"]\nremediation_daily_token_budget = 100\ndaily_write_round_budget = 1\n\n[driver]\nkind = \"stub\"",
+            server.uri(),
+            dir.display(),
+            source.display(),
+            scratch.display()
+        );
+        let config = Arc::new(Config::from_toml_str(&toml, Some("token".to_string())).unwrap());
+        let log_store = LogStore::new(&crate::config::LogsConfig {
+            dir: Some(dir.join("logs")),
+            retention_days: 7,
+        })
+        .unwrap();
+        let state = Arc::new(Mutex::new(DoctorState::default()));
+        let mut problem = QueuedProblem::new(
+            ProblemSource::Report,
+            "title".to_string(),
+            "excerpt".to_string(),
+            None,
+            None,
+            Utc::now(),
+            -1,
+        );
+        problem.finding_id = Some(41);
+        state
+            .lock()
+            .unwrap()
+            .recent
+            .insert(problem.fingerprint.clone(), problem.clone());
+        let driver = CountDriver::default();
+        let mut worker = Worker {
+            config,
+            client: RemoterClient::new(&server.uri(), "token", None),
+            driver: Arc::new(driver.clone()),
+            log_store,
+            state: state.clone(),
+            active_runs: Arc::new(Mutex::new(HashSet::new())),
+            path: dir.join("doctor-state.json"),
+            cancel: CancellationToken::new(),
+        };
+        let action = DiagnosticAction {
+            id: 31,
+            finding_id: Some(41),
+            kind: "daemonOperation".to_string(),
+            round: 0,
+            payload: serde_json::json!({"objective": "repair", "risk": "low"}),
+            writable_paths: vec![scratch.to_string_lossy().into_owned()],
+            timeout_secs: Some(60),
+            ..Default::default()
+        };
+        let attempt = DiagnosticAttempt {
+            id: 51,
+            action_id: 31,
+            attempt: 1,
+            status: "running".to_string(),
+            ..Default::default()
+        };
+        let finding = DiagnosticFinding {
+            id: Some(41),
+            fingerprint: problem.fingerprint,
+            source: "report".to_string(),
+            title: "title".to_string(),
+            source_excerpt: Some("excerpt".to_string()),
+            occurrences: 1,
+            ..Default::default()
+        };
+        worker
+            .remediate(action, attempt, "lease-token".to_string(), finding)
+            .await;
+        assert_eq!(driver.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let state = state.lock().unwrap();
+        assert_eq!(state.write_circuit, WriteCircuit::Open);
+        assert_eq!(state.write_rounds_used, 1);
+        drop(state);
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -1305,6 +1657,99 @@ mod tests {
         assert_eq!(entries.first().unwrap()["text"], "message 5");
         assert_eq!(entries.last().unwrap()["text"], "message 1004");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn restored_log_not_important_is_dismissed_on_backend_once() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_json, method, path},
+        };
+
+        let server = MockServer::start().await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-dismiss-{}", std::process::id()));
+        let (mut worker, state, _) = blocked_worker(&dir, &server.uri(), false);
+        let mut problem = QueuedProblem::new(
+            ProblemSource::DaemonLog,
+            "retry".to_string(),
+            "expected failure".to_string(),
+            None,
+            None,
+            Utc::now(),
+            -1,
+        );
+        problem.finding_id = Some(41);
+        problem.placeholder_created = true;
+        let response = AnalysisResponse {
+            outcome: AnalysisOutcome::NotImportant,
+            title: None,
+            body: None,
+            resolution: Some("Expected retry".to_string()),
+            severity: None,
+            actions: Vec::new(),
+            verification_evidence: None,
+        };
+        let body = model::finding_body(&problem, "notImportant", Some(&response));
+        let finding_path = format!("/api/v1/agent/diagnostic-findings/{}", problem.fingerprint);
+        Mock::given(method("PUT"))
+            .and(path(&finding_path))
+            .and(body_json(body))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 41,
+                "fingerprint": problem.fingerprint,
+                "source": "daemonLog",
+                "status": "dismissed"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        worker.finish_analysis(problem.clone(), response.clone()).await;
+        problem.finding_id = None;
+        problem.placeholder_created = false;
+        worker.finish_analysis(problem, response).await;
+        let put_requests = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.method == "PUT")
+            .count();
+        assert_eq!(put_requests, 1);
+        assert!(state.lock().unwrap().active_call.is_none());
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn claim_recovery_uses_the_persisted_fingerprint() {
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-fingerprint-{}", std::process::id()));
+        let (worker, state, _) = blocked_worker(&dir, "http://localhost", false);
+        let mut problem = QueuedProblem::new(
+            ProblemSource::Report,
+            "title".to_string(),
+            "excerpt".to_string(),
+            Some(1),
+            Some(2),
+            Utc::now(),
+            -1,
+        );
+        problem.fingerprint = "real-fingerprint".to_string();
+        problem.finding_id = Some(41);
+        state
+            .lock()
+            .unwrap()
+            .recent
+            .insert(problem.fingerprint.clone(), problem);
+        assert_eq!(worker.finding_fingerprint(41).as_deref(), Some("real-fingerprint"));
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn initial_remediation_round_is_allowed() {
+        assert!(remediation_round_within_limit(0, 5));
+        assert!(remediation_round_within_limit(5, 5));
+        assert!(!remediation_round_within_limit(6, 5));
     }
 
     #[test]

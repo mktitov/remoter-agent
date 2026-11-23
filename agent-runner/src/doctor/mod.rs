@@ -151,12 +151,7 @@ impl DoctorHandle {
                     .state
                     .as_ref()
                     .map(|state| state.lock().expect("Doctor state poisoned"));
-                let conflicting = state.as_ref().is_some_and(|state| {
-                    state
-                        .active_write
-                        .as_ref()
-                        .is_some_and(|write| write.source_task_id == Some(task_id))
-                });
+                let conflicting = state.as_ref().is_some_and(|state| state.active_write.is_some());
                 if !conflicting {
                     active_runs.insert(task_id);
                     drop(state);
@@ -223,5 +218,39 @@ impl Drop for DoctorRunGuard {
                 .expect("Doctor active runs poisoned")
                 .remove(&self.task_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doctor::state::ActiveWrite;
+
+    #[tokio::test]
+    async fn any_active_write_blocks_every_ticket_run() {
+        let (wake, _) = mpsc::channel(1);
+        let state = Arc::new(Mutex::new(DoctorState {
+            active_write: Some(ActiveWrite {
+                attempt_id: 1,
+                action_id: 2,
+                fingerprint: "finding".to_string(),
+                source_task_id: Some(280),
+                started_at: Utc::now(),
+            }),
+            ..DoctorState::default()
+        }));
+        let handle = DoctorHandle {
+            enabled: true,
+            state: Some(state),
+            wake,
+            cancel: CancellationToken::new(),
+            join: Arc::new(Mutex::new(None)),
+            active_runs: Arc::new(Mutex::new(HashSet::new())),
+            queue_config: crate::doctor_config::DoctorConfig::default(),
+            state_path: std::path::PathBuf::new(),
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(handle.acquire_run(999, cancel).await.is_none());
     }
 }

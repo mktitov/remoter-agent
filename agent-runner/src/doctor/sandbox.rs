@@ -106,13 +106,8 @@ pub async fn start(
     let writable_paths = scope.map(|scope| scope.writable_paths.clone()).unwrap_or_default();
     match config.execution.mode {
         ExecutionMode::Host => {
-            if !read_only {
-                anyhow::bail!("Doctor host write is forbidden");
-            }
-            Ok(DoctorRuntime {
-                exec: ExecEnv::host(false),
-                container: None,
-            })
+            let _ = read_only;
+            anyhow::bail!("Doctor host mode is forbidden; use execution.mode = \"bwrap\" or \"container\"")
         }
         ExecutionMode::Bwrap => Ok(DoctorRuntime {
             exec: ExecEnv::Bwrap(BwrapExec {

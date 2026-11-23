@@ -80,8 +80,19 @@ async fn main() -> anyhow::Result<()> {
         config.stall_idle_secs,
         config.stall_grace_secs,
     )?;
-    let doctor = doctor::DoctorHandle::start(config.clone(), client.clone(), driver.clone(), log_store.clone())?;
-    let mut daemon = Daemon::new(config.clone(), client, driver, log_store.clone()).with_doctor(doctor.clone());
+    let doctor_client = client.clone();
+    let doctor_driver = driver.clone();
+    let mut daemon =
+        Daemon::new(config.clone(), client, driver, log_store.clone()).with_doctor(doctor::DoctorHandle::disabled());
+
+    // Retries transient backend outages forever; fatal on a human token or a
+    // non-transient HTTP error (spec §5.1/§5.7).
+    daemon.validate_token().await?;
+
+    // Finish orphan `running` rows and runtimes before Doctor can start a write.
+    daemon.reconcile().await;
+    let doctor = doctor::DoctorHandle::start(config.clone(), doctor_client, doctor_driver, log_store.clone())?;
+    daemon = daemon.with_doctor(doctor.clone());
 
     // Best-effort log shipper: batches the queue to `POST /agent-logs`.
     tokio::spawn(logs::run_shipper_with_doctor(
@@ -89,13 +100,6 @@ async fn main() -> anyhow::Result<()> {
         RemoterClient::new(&config.api_url, &config.token, config.workspace_id),
         Some(doctor.clone()),
     ));
-
-    // Retries transient backend outages forever; fatal on a human token or a
-    // non-transient HTTP error (spec §5.1/§5.7).
-    daemon.validate_token().await?;
-
-    // Finish orphan `running` rows from a previous process (spec §5.7).
-    daemon.reconcile().await;
 
     let staging_handle = daemon.staging_handle();
     let interval = std::time::Duration::from_secs(config.poll_interval_secs);

@@ -410,6 +410,42 @@ async fn resumed_session_prompt_failure_falls_back_to_fresh() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[tokio::test]
+async fn doctor_write_prompt_failure_never_retries_on_a_fresh_session() {
+    let dir = test_dir("doctor-write-no-retry");
+    let capture = dir.join("capture.jsonl");
+    let mut run_spec = spec(
+        &dir,
+        "doctor",
+        Some("known-session".to_string()),
+        vec![
+            ("FAKE_AGENT_CAPTURE".to_string(), capture.to_string_lossy().to_string()),
+            (
+                "FAKE_AGENT_FAIL_PROMPT_ON_SESSION".to_string(),
+                "known-session".to_string(),
+            ),
+        ],
+        vec![],
+    );
+    run_spec.doctor = Some(remoter_agent::driver::DoctorRunOptions { read_only: false });
+    let error = driver().run(run_spec).await.unwrap_err();
+    assert!(matches!(error.source, DriverError::Permanent(_)), "{error}");
+    let events = read_capture(&capture);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.get("prompt_failed").is_some())
+            .count(),
+        1
+    );
+    assert_eq!(events.iter().filter(|event| event.get("prompt").is_some()).count(), 1);
+    assert!(
+        events.iter().all(|event| event.get("session_new").is_none()),
+        "{events:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// When the fresh session's prompt fails too, the error propagates and is
 /// classified as before — the context-limit wording is Permanent (§5.7).
 #[tokio::test]

@@ -683,14 +683,27 @@ fn write_run_files(options: &LaunchOptions, run_dir: &Path) -> anyhow::Result<()
     Ok(())
 }
 
-fn ca_bundle() -> anyhow::Result<PathBuf> {
-    let cert = Path::new(CA_BUNDLE)
-        .canonicalize()
-        .context("resolve the system CA bundle")?;
-    if !cert.is_file() || !cert.starts_with("/nix/store") {
-        bail!("a CA bundle in /nix/store is required");
+pub fn ca_bundle() -> anyhow::Result<PathBuf> {
+    for candidate in [CA_BUNDLE, DART_CA_BUNDLE, "/etc/ssl/certs/ca-certificates.crt"] {
+        if let Ok(cert) = Path::new(candidate).canonicalize()
+            && cert.is_file()
+            && cert.starts_with("/nix/store")
+        {
+            return Ok(cert);
+        }
     }
-    Ok(cert)
+    let mut candidates = fs::read_dir("/nix/store")
+        .context("scan /nix/store for a CA bundle")?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains("cacert"))
+        .map(|entry| entry.path().join("etc/ssl/certs/ca-bundle.crt"))
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    candidates.sort();
+    candidates
+        .into_iter()
+        .next()
+        .context("a CA bundle in /nix/store is required (install nixpkgs#cacert)")
 }
 
 fn resolve_store_shell() -> anyhow::Result<PathBuf> {

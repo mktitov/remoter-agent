@@ -168,6 +168,7 @@ impl AgentDriver for AcpDriver {
         let activity_for_permission = activity.clone();
         let activity_for_elicitation = activity.clone();
         let doctor_read_only = spec.doctor.is_some_and(|options| options.read_only);
+        let doctor_write = spec.doctor.is_some_and(|options| !options.read_only);
 
         // Log the outgoing prompt before any session setup can fail.
         spec.logger.log_prompt(&spec.prompt);
@@ -271,7 +272,7 @@ impl AgentDriver for AcpDriver {
                 };
                 let response = match cx.send_request(prompt_request(session_id.clone())).block_task().await {
                     Ok(response) => response,
-                    Err(e) if resumed => {
+                    Err(e) if resumed && !doctor_write => {
                         // A resume can succeed while the session is already too
                         // big for the provider: the first prompt then dies on
                         // compaction / context-limit (task 11: a ~60 MB session

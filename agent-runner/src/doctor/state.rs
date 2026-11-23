@@ -28,6 +28,24 @@ impl ProblemSource {
         }
     }
 
+    pub fn as_api_str(self) -> &'static str {
+        match self {
+            Self::Report => "report",
+            Self::DaemonLog => "daemonLog",
+            Self::AcpLog => "acpLog",
+            Self::System => "system",
+        }
+    }
+
+    pub fn from_api_str(value: &str) -> Self {
+        match value {
+            "report" => Self::Report,
+            "acpLog" | "acp_log" => Self::AcpLog,
+            "system" => Self::System,
+            _ => Self::DaemonLog,
+        }
+    }
+
     pub fn is_log(self) -> bool {
         matches!(self, Self::DaemonLog | Self::AcpLog)
     }
@@ -37,6 +55,8 @@ impl ProblemSource {
 #[serde(rename_all = "camelCase")]
 pub struct QueuedProblem {
     pub fingerprint: String,
+    #[serde(default)]
+    pub finding_id: Option<i32>,
     pub source: ProblemSource,
     pub title: String,
     pub excerpt: String,
@@ -70,6 +90,7 @@ impl QueuedProblem {
         let fingerprint = fingerprint(source, &normalized);
         Self {
             fingerprint,
+            finding_id: None,
             source,
             title,
             excerpt,
@@ -227,12 +248,13 @@ impl DoctorState {
         if state.schema_version != 1 {
             anyhow::bail!("unsupported Doctor state schema {}", state.schema_version);
         }
+        state.rollover(now);
         if state.active_write.take().is_some() {
             state.write_circuit = WriteCircuit::Open;
             state.last_error = Some("daemon restarted during a write round; result is unknown".to_string());
         }
         if let Some(active) = state.active_call.take() {
-            state.charge(active.bucket, None, None, active.estimate);
+            state.charge_at(active.bucket, None, None, active.estimate, now);
             if active.half_open_probe {
                 state.analysis_circuit = AnalysisCircuit::Open;
                 state.analysis_opened_at = Some(now.timestamp());
@@ -240,7 +262,6 @@ impl DoctorState {
             }
             state.requeue(active.problem);
         }
-        state.rollover(now);
         Ok(state)
     }
 
@@ -287,6 +308,18 @@ impl DoctorState {
     }
 
     pub fn charge(&mut self, bucket: TokenBucket, input: Option<i64>, output: Option<i64>, estimate: u64) -> u64 {
+        self.charge_at(bucket, input, output, estimate, Utc::now())
+    }
+
+    pub fn charge_at(
+        &mut self,
+        bucket: TokenBucket,
+        input: Option<i64>,
+        output: Option<i64>,
+        estimate: u64,
+        now: DateTime<Utc>,
+    ) -> u64 {
+        self.rollover(now);
         let tokens = match (input, output) {
             (Some(input), Some(output)) => input.max(0) as u64 + output.max(0) as u64,
             _ => estimate,
@@ -439,6 +472,46 @@ impl DoctorState {
         }
     }
 
+    pub fn restore(&mut self, problem: QueuedProblem, config: &DoctorConfig, now: DateTime<Utc>) {
+        if let Some(active) = self
+            .active_call
+            .as_mut()
+            .filter(|active| active.problem.fingerprint == problem.fingerprint)
+        {
+            active.problem.finding_id = problem.finding_id;
+            active.problem.occurrences = active.problem.occurrences.max(problem.occurrences);
+            active.problem.placeholder_created = true;
+            active.problem.evidence = problem.evidence;
+            return;
+        }
+        let queue = if problem.source == ProblemSource::Report {
+            &mut self.report_queue
+        } else {
+            &mut self.log_queue
+        };
+        if let Some(existing) = queue
+            .iter_mut()
+            .find(|queued| queued.fingerprint == problem.fingerprint)
+        {
+            existing.finding_id = problem.finding_id;
+            existing.occurrences = existing.occurrences.max(problem.occurrences);
+            existing.placeholder_created = true;
+            existing.evidence = problem.evidence;
+            return;
+        }
+        let restored_occurrences = problem.occurrences;
+        let fingerprint = problem.fingerprint.clone();
+        self.enqueue(problem, config, now);
+        let queue = if self.report_queue.iter().any(|queued| queued.fingerprint == fingerprint) {
+            &mut self.report_queue
+        } else {
+            &mut self.log_queue
+        };
+        if let Some(queued) = queue.iter_mut().find(|queued| queued.fingerprint == fingerprint) {
+            queued.occurrences = queued.occurrences.max(restored_occurrences);
+        }
+    }
+
     pub fn arm_call(&mut self, problem: &mut QueuedProblem, bucket: TokenBucket, estimate: u64) {
         self.merge_active(problem);
         let half_open_probe = self.analysis_half_open_probe && bucket == TokenBucket::Analysis;
@@ -462,7 +535,6 @@ impl DoctorState {
         problem.last_seen_at = problem.last_seen_at.max(active.problem.last_seen_at);
         problem.excerpt = active.problem.excerpt.clone();
         problem.evidence = active.problem.evidence.clone();
-        problem.pending_verification |= active.problem.pending_verification;
         problem.placeholder_created |= active.problem.placeholder_created;
         if problem.session_id.is_none() {
             problem.session_id = active.problem.session_id.clone();
@@ -471,6 +543,13 @@ impl DoctorState {
 
     pub fn requeue(&mut self, mut problem: QueuedProblem) {
         self.merge_active(&mut problem);
+        if self.analysis_circuit == AnalysisCircuit::HalfOpen
+            && self.active_call.as_ref().is_some_and(|active| active.half_open_probe)
+        {
+            self.analysis_circuit = AnalysisCircuit::Open;
+            self.analysis_opened_at = Some(Utc::now().timestamp());
+            self.analysis_half_open_probe = false;
+        }
         self.active_call = None;
         if problem.source == ProblemSource::Report {
             self.report_queue.push_front(problem);
@@ -727,6 +806,22 @@ mod tests {
     }
 
     #[test]
+    fn call_completed_after_midnight_is_charged_to_the_new_day() {
+        let mut state = DoctorState {
+            utc_day: now().date_naive(),
+            analysis_tokens_used: 10,
+            ..DoctorState::default()
+        };
+        let next_day = now() + chrono::Duration::days(1);
+        assert_eq!(
+            state.charge_at(TokenBucket::Analysis, Some(20), Some(30), 999, next_day),
+            50
+        );
+        assert_eq!(state.utc_day, next_day.date_naive());
+        assert_eq!(state.analysis_tokens_used, 50);
+    }
+
+    #[test]
     fn utc_rollover_resets_only_daily_counters() {
         let mut state = DoctorState {
             triage_tokens_used: 100,
@@ -789,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn restart_restores_active_analysis_and_charges_unknown_usage() {
+    fn restart_next_utc_day_restores_active_analysis_and_charges_unknown_usage() {
         let dir = std::env::temp_dir().join(format!("remoter-doctor-active-call-{}", std::process::id()));
         let path = dir.join("doctor-state.json");
         let mut state = DoctorState::default();
@@ -806,7 +901,8 @@ mod tests {
         state.arm_call(&mut problem, TokenBucket::Analysis, 90);
         state.enqueue(problem, &config(), now());
         state.save(&path).unwrap();
-        let restored = DoctorState::load(&path, now()).unwrap();
+        let restored = DoctorState::load(&path, now() + chrono::Duration::days(1)).unwrap();
+        assert_eq!(restored.utc_day, (now() + chrono::Duration::days(1)).date_naive());
         assert_eq!(restored.analysis_tokens_used, 90);
         assert!(restored.active_call.is_none());
         assert_eq!(restored.log_queue.len(), 1);
@@ -870,6 +966,46 @@ mod tests {
             state.begin_call(TokenBucket::Triage, &config, probe_time),
             BeginCall::Blocked("budget_exhausted".to_string())
         );
+    }
+
+    #[test]
+    fn aborted_half_open_probe_reopens_instead_of_sticking() {
+        let mut config = config();
+        config.analysis_failure_threshold = 1;
+        let mut state = DoctorState::default();
+        state.analysis_failure(FailureClass::Infrastructure, &config, now());
+        let probe_time = now() + chrono::Duration::seconds(61);
+        assert_eq!(
+            state.begin_call(TokenBucket::Analysis, &config, probe_time),
+            BeginCall::Allowed { half_open_probe: true }
+        );
+        let mut problem = QueuedProblem::new(
+            ProblemSource::Report,
+            "title".to_string(),
+            "excerpt".to_string(),
+            Some(1),
+            Some(2),
+            probe_time,
+            -1,
+        );
+        state.arm_call(&mut problem, TokenBucket::Analysis, 100);
+        state.requeue(problem);
+        assert_eq!(state.analysis_circuit, AnalysisCircuit::Open);
+        assert!(!state.analysis_half_open_probe);
+        assert_eq!(
+            state.begin_call(TokenBucket::Analysis, &config, probe_time),
+            BeginCall::Blocked("analysis_circuit_open".to_string())
+        );
+        assert!(matches!(
+            state.begin_call(
+                TokenBucket::Analysis,
+                &config,
+                Utc::now() + chrono::Duration::seconds(61)
+            ),
+            BeginCall::Allowed { half_open_probe: true }
+        ));
+        state.analysis_success();
+        assert_eq!(state.analysis_circuit, AnalysisCircuit::Closed);
     }
 
     #[test]
@@ -992,6 +1128,28 @@ mod tests {
             state.begin_call(TokenBucket::Triage, &config, now()),
             BeginCall::Blocked("flood_guard".to_string())
         );
+    }
+
+    #[test]
+    fn periodic_restore_is_deduplicated() {
+        let config = config();
+        let mut state = DoctorState::default();
+        let mut problem = QueuedProblem::new(
+            ProblemSource::Report,
+            "title".to_string(),
+            "excerpt".to_string(),
+            Some(1),
+            Some(2),
+            now(),
+            -1,
+        );
+        problem.finding_id = Some(41);
+        problem.occurrences = 7;
+        state.restore(problem.clone(), &config, now());
+        state.restore(problem, &config, now());
+        assert_eq!(state.report_queue.len(), 1);
+        assert_eq!(state.report_queue[0].occurrences, 7);
+        assert_eq!(state.flood_events.len(), 1);
     }
 
     #[test]

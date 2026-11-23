@@ -687,10 +687,7 @@ fn prerequisites(test: &str) -> Option<Tools> {
             "/nix/var/nix/daemon-socket/socket",
             !Path::new("/nix/var/nix/daemon-socket/socket").exists(),
         ),
-        (
-            "/etc/ssl/certs/ca-bundle.crt",
-            !Path::new("/etc/ssl/certs/ca-bundle.crt").is_file(),
-        ),
+        ("CA bundle in /nix/store", remoter_agent::bwrap::ca_bundle().is_err()),
     ]
     .into_iter()
     .filter_map(|(name, missing)| missing.then_some(name))

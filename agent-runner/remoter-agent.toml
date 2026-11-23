@@ -98,6 +98,7 @@ kind = "kimi-acp"    # dry-run = "stub"; real ACP agents = "kimi-acp" or "openco
 # The two model aliases must exist in driver.kimi_config. Token usage is input +
 # output, tracked independently for triage, analysis and remediation. Missing
 # usage telemetry charges the corresponding conservative per-call estimate.
+# Doctor requires execution.mode = "bwrap" or "container"; host mode is rejected.
 # [doctor]
 # enabled = false
 # source_dir = "/opt/remoter-agent/src"       # always read-only

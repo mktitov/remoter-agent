@@ -152,12 +152,13 @@ are atomically persisted in `<workspace_root>/doctor-state.json`. A restart
 requeues interrupted analysis, charges its conservative estimate and resumes
 post-remediation verification read-only. UTC rollover resets only daily counters.
 
-Doctor write is independently disabled by default. Approved remediation runs for
-one round, in a continuing session, with transcript/progress reporting and a
-read-only verification analysis afterwards. Only `bwrap` and `container` modes
-are supported: source/config/reference data stay read-only and approved paths
-must canonicalize under `allowed_write_roots`. Host write never falls back to an
-unsandboxed process. Container mode uses `doctor.container_image` and a dedicated
+Doctor write is independently disabled by default. Doctor requires `bwrap` or
+`container` mode in this version: host mode is rejected because it has no
+enforced read-only isolation. Approved remediation runs for one round, in a
+continuing session, with transcript/progress reporting and a read-only
+verification analysis afterwards. Source/config/reference data stay read-only
+and approved paths must canonicalize under `allowed_write_roots`. Host write
+never falls back to an unsandboxed process. Container mode uses `doctor.container_image` and a dedicated
 container without project sidecars. Doctor sessions receive neither repository
 MCP configuration nor the daemon token, Docker socket or SSH agent.
 

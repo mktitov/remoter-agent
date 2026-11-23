@@ -508,6 +508,11 @@ impl Config {
         let mut doctor = file.doctor;
         crate::doctor_config::expand_paths(&mut doctor, expand_tilde_path);
         doctor.validate(&driver)?;
+        if doctor.enabled && execution.mode == ExecutionMode::Host {
+            anyhow::bail!(
+                "doctor.enabled = true requires execution.mode = \"bwrap\" or \"container\"; host Doctor is forbidden until read-only isolation is enforced"
+            );
+        }
         Ok(Self {
             api_url: api_url.trim_end_matches('/').to_string(),
             token,
@@ -1259,7 +1264,7 @@ kimi_config = "{}"
         let toml = TOML.replace(
             "[driver]\nkind = \"stub\"",
             &format!(
-                "[doctor]\nenabled = true\ntriage_daily_token_budget = 0\nanalysis_daily_token_budget = 0\nremediation_daily_token_budget = 0\ndaily_write_round_budget = 0\n\n[driver]\nkind = \"kimi-acp\"\nremoter_mcp_command = \"/opt/remoter-mcp\"\nkimi_config = \"{}\"",
+                "[execution]\nmode = \"bwrap\"\n\n[doctor]\nenabled = true\ntriage_daily_token_budget = 0\nanalysis_daily_token_budget = 0\nremediation_daily_token_budget = 0\ndaily_write_round_budget = 0\n\n[driver]\nkind = \"kimi-acp\"\nremoter_mcp_command = \"/opt/remoter-mcp\"\nkimi_config = \"{}\"",
                 kimi.display()
             ),
         );
@@ -1270,6 +1275,11 @@ kimi_config = "{}"
             "analysis_model = \"kimi-code/missing\"\ntriage_daily_token_budget = 0",
         );
         assert!(Config::from_toml_str(&invalid, Some("tok".to_string())).is_err());
+        let host = toml.replace("[execution]\nmode = \"bwrap\"\n\n", "");
+        let error = Config::from_toml_str(&host, Some("tok".to_string()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("host Doctor is forbidden"), "{error}");
         std::fs::remove_dir_all(dir).ok();
     }
 }

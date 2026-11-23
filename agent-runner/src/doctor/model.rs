@@ -59,11 +59,21 @@ pub fn parse_analysis(text: &str) -> anyhow::Result<AnalysisResponse> {
     if outcome == AnalysisOutcome::Resolved && !has_evidence(raw.verification_evidence.as_ref()) {
         anyhow::bail!("Doctor resolved outcome requires non-empty verificationEvidence");
     }
+    if outcome == AnalysisOutcome::NeedsAction && raw.actions.is_empty() {
+        anyhow::bail!("Doctor needsAction outcome requires at least one action");
+    }
     let actions = raw
         .actions
         .into_iter()
         .map(validate_action)
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut keys = std::collections::BTreeSet::new();
+    for action in &actions {
+        let key = action["key"].as_str().expect("validated action key");
+        if !keys.insert(key) {
+            anyhow::bail!("duplicate Doctor action key {key:?}");
+        }
+    }
     Ok(AnalysisResponse {
         outcome,
         title: raw.title,
@@ -92,26 +102,62 @@ fn validate_action(mut action: serde_json::Value) -> anyhow::Result<serde_json::
     if object.contains_key("commandId") || object.contains_key("command_id") {
         anyhow::bail!("Doctor commandId is not supported");
     }
+    for field in ["key", "title"] {
+        if object
+            .get(field)
+            .and_then(|value| value.as_str())
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            anyhow::bail!("Doctor action requires a non-empty string {field}");
+        }
+    }
     let kind = object
         .get("kind")
         .and_then(|value| value.as_str())
         .ok_or_else(|| anyhow::anyhow!("Doctor action has no kind"))?;
-    if !matches!(kind, "createTask" | "daemonOperation" | "humanAction") {
-        anyhow::bail!("unsupported Doctor action kind {kind:?}");
-    }
-    if kind == "daemonOperation" {
-        for field in [
-            "objective",
-            "expectedOutcome",
-            "verificationPlan",
-            "risk",
-            "writablePaths",
-            "timeoutSecs",
-        ] {
-            if !object.contains_key(field) {
-                anyhow::bail!("daemonOperation is missing {field}");
+    match kind {
+        "daemonOperation" => {
+            for field in ["objective", "expectedOutcome", "verificationPlan", "risk"] {
+                if object
+                    .get(field)
+                    .and_then(|value| value.as_str())
+                    .is_none_or(|value| value.trim().is_empty())
+                {
+                    anyhow::bail!("daemonOperation requires a non-empty string {field}");
+                }
+            }
+            for field in ["proposedCommands", "writablePaths"] {
+                if !object.get(field).is_some_and(|value| {
+                    value
+                        .as_array()
+                        .is_some_and(|values| values.iter().all(|value| value.is_string()))
+                }) {
+                    anyhow::bail!("daemonOperation requires string array {field}");
+                }
+            }
+            if !object
+                .get("timeoutSecs")
+                .and_then(|value| value.as_u64())
+                .is_some_and(|value| value > 0)
+            {
+                anyhow::bail!("daemonOperation requires a positive integer timeoutSecs");
             }
         }
+        "createTask" => {
+            if !object.get("description").is_some_and(|value| value.is_string()) {
+                anyhow::bail!("createTask requires a string description");
+            }
+        }
+        "humanAction" => {
+            if object
+                .get("objective")
+                .and_then(|value| value.as_str())
+                .is_none_or(|value| value.trim().is_empty())
+            {
+                anyhow::bail!("humanAction requires a non-empty objective");
+            }
+        }
+        other => anyhow::bail!("unsupported Doctor action kind {other:?}"),
     }
     Ok(action)
 }
@@ -131,7 +177,7 @@ pub fn triage_prompt(problem: &QueuedProblem) -> String {
     format!(
         "You are Agent Doctor's read-only log triage. Classify only whether this sanitized operational error needs deep analysis. Expected retries and warnings are out of scope. Do not create findings, propose actions, run mutating commands, or access credentials. Respond with exactly one JSON object: {{\"outcome\":\"ignore\"}} or {{\"outcome\":\"needsDeepAnalysis\"}}.\n\nSource: {}\nTitle: {}\nOccurrences: {}\nSource task: {:?}\nSource run: {:?}\nSanitized evidence:\n{}\nExcerpt:\n{}",
         problem.source.as_str(),
-        problem.title,
+        sanitize(&problem.title),
         problem.occurrences,
         problem.source_task_id,
         problem.source_run_id,
@@ -149,7 +195,7 @@ pub fn analysis_prompt(problem: &QueuedProblem, remediation: bool) -> String {
     format!(
         "You are Agent Doctor's deep analysis model in a persistent per-finding ACP session. {phase}\nReturn exactly one JSON object with outcome notImportant, needsAction, or resolved. resolved requires non-empty verificationEvidence containing concrete checks. needsAction may include typed actions createTask, daemonOperation, humanAction. daemonOperation fields: key, kind, title, objective, proposedCommands (informational strings only), expectedOutcome, verificationPlan, risk, writablePaths, timeoutSecs. Never emit commandId or a command allowlist. createTask fields: key, kind, title, description; sourceTaskId and featureId are filled from finding context when omitted. It creates an ordinary bug related to the source ticket. notImportant requires resolution explaining why. Use only sanitized evidence and read-only inspection.\n\nSource: {}\nTitle: {}\nOccurrences: {}\nRemediation round: {}\nSource task: {:?}\nSource run: {:?}\nEvidence:\n{}\nExcerpt:\n{}",
         problem.source.as_str(),
-        problem.title,
+        sanitize(&problem.title),
         problem.occurrences,
         problem.remediation_round,
         problem.source_task_id,
@@ -200,7 +246,7 @@ pub fn finding_body(problem: &QueuedProblem, outcome: &str, response: Option<&An
         .unwrap_or_else(|| serde_json::json!([]));
     let mut body = serde_json::json!({
         "outcome": outcome,
-        "source": problem.source.as_str(),
+        "source": problem.source.as_api_str(),
         "severity": severity,
         "title": title,
         "sourceExcerpt": sanitize(&problem.excerpt),
@@ -267,7 +313,86 @@ pub fn sanitize(input: &str) -> String {
         sanitized.replace_range(start..value_end, "Bearer [redacted]");
         cursor = start + "Bearer [redacted]".len();
     }
-    sanitized.chars().take(16 * 1024).collect()
+    redact_key_values(&sanitized).chars().take(16 * 1024).collect()
+}
+
+fn redact_key_values(input: &str) -> String {
+    const KEYS: &[&str] = &[
+        "apikey",
+        "api_key",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "cookie",
+        "set-cookie",
+        "authorization",
+    ];
+    let mut output = input.to_string();
+    let mut cursor = 0;
+    while cursor < output.len() {
+        let lower = output[cursor..].to_ascii_lowercase();
+        let Some((key_start, key)) = KEYS
+            .iter()
+            .filter_map(|key| lower.find(key).map(|start| (cursor + start, *key)))
+            .min_by_key(|(start, _)| *start)
+        else {
+            break;
+        };
+        let before = output[..key_start].chars().next_back();
+        if before.is_some_and(|character| character.is_alphanumeric() || character == '_') {
+            cursor = key_start + key.len();
+            continue;
+        }
+        let key_end = key_start + key.len();
+        let mut separator_end = key_end;
+        if output[separator_end..].starts_with('"') {
+            separator_end += 1;
+        }
+        while output[separator_end..].starts_with(char::is_whitespace) {
+            separator_end += output[separator_end..].chars().next().map(char::len_utf8).unwrap_or(0);
+        }
+        let separator = output.as_bytes().get(separator_end).copied();
+        if separator != Some(b'=') && separator != Some(b':') {
+            cursor = key_end;
+            continue;
+        }
+        separator_end += 1;
+        while output[separator_end..].starts_with(char::is_whitespace) {
+            separator_end += output[separator_end..].chars().next().map(char::len_utf8).unwrap_or(0);
+        }
+        let quote = output[separator_end..]
+            .chars()
+            .next()
+            .filter(|character| matches!(character, '\'' | '"'));
+        let value_start = separator_end + quote.map(char::len_utf8).unwrap_or(0);
+        if value_start >= output.len() {
+            break;
+        }
+        let value_end = if let Some(quote) = quote {
+            output[value_start..]
+                .find(quote)
+                .map(|offset| value_start + offset)
+                .unwrap_or(output.len())
+        } else if matches!(key, "cookie" | "set-cookie" | "authorization") {
+            output[value_start..]
+                .find(['\n', '\r'])
+                .map(|offset| value_start + offset)
+                .unwrap_or(output.len())
+        } else {
+            output[value_start..]
+                .find(|character: char| character.is_whitespace() || matches!(character, ',' | ';' | '&' | '}' | ']'))
+                .map(|offset| value_start + offset)
+                .unwrap_or(output.len())
+        };
+        if value_start == value_end {
+            cursor = value_end;
+            continue;
+        }
+        output.replace_range(value_start..value_end, "[redacted]");
+        cursor = value_start + "[redacted]".len();
+    }
+    output
 }
 
 fn sanitized_json(value: &serde_json::Value) -> String {
@@ -379,6 +504,29 @@ mod tests {
     }
 
     #[test]
+    fn needs_action_requires_nonempty_typed_actions() {
+        assert!(parse_analysis("{\"outcome\":\"needsAction\",\"actions\":[]}").is_err());
+        let missing_title = serde_json::json!({
+            "outcome": "needsAction",
+            "actions": [{"key": "bug", "kind": "createTask", "description": "details"}]
+        });
+        assert!(parse_analysis(&missing_title.to_string()).is_err());
+        let valid = serde_json::json!({
+            "outcome": "needsAction",
+            "actions": [{"key": "bug", "kind": "createTask", "title": "Bug", "description": "details"}]
+        });
+        assert_eq!(parse_analysis(&valid.to_string()).unwrap().actions.len(), 1);
+        let duplicate = serde_json::json!({
+            "outcome": "needsAction",
+            "actions": [
+                {"key": "bug", "kind": "createTask", "title": "Bug", "description": "one"},
+                {"key": "bug", "kind": "createTask", "title": "Bug 2", "description": "two"}
+            ]
+        });
+        assert!(parse_analysis(&duplicate.to_string()).is_err());
+    }
+
+    #[test]
     fn report_placeholder_precedes_analysis_and_carries_source_links() {
         let problem = QueuedProblem::new(
             ProblemSource::Report,
@@ -395,6 +543,23 @@ mod tests {
         assert_eq!(body["sourceRunId"], 1665);
         assert_eq!(body["analysisError"], "budget_exhausted");
         assert!(body["actions"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn log_sources_use_backend_camel_case_only_on_http() {
+        let problem = QueuedProblem::new(
+            ProblemSource::DaemonLog,
+            "daemon failed".to_string(),
+            "error".to_string(),
+            None,
+            None,
+            Utc::now(),
+            -1,
+        );
+        assert_eq!(finding_body(&problem, "needsAction", None)["source"], "daemonLog");
+        assert_eq!(problem.source.as_str(), "daemon_log");
+        assert_eq!(ProblemSource::from_api_str("acpLog"), ProblemSource::AcpLog);
+        assert_eq!(ProblemSource::from_api_str("daemonLog"), ProblemSource::DaemonLog);
     }
 
     #[test]
@@ -417,6 +582,34 @@ mod tests {
         assert_eq!(payload["risk"], "approved-risk");
         assert_eq!(payload["timeoutSecs"], 60);
         assert_eq!(payload["writablePaths"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn common_credentials_are_removed_before_llm_prompts() {
+        assert_eq!(
+            sanitize("authorization: \"Basic zulu\""),
+            "authorization: \"[redacted]\""
+        );
+        assert_eq!(
+            sanitize("{\n  \"authorization\": \"Basic zulu\"\n}"),
+            "{\n  \"authorization\": \"[redacted]\"\n}"
+        );
+        let mut problem = QueuedProblem::new(
+            ProblemSource::AcpLog,
+            "apiKey=alpha".to_string(),
+            "password=\"bravo\" token: charlie cookie: session=delta".to_string(),
+            None,
+            None,
+            Utc::now(),
+            -1,
+        );
+        problem.evidence = serde_json::json!({"authorization": "Basic zulu", "nested": [{"secret": "echo"}]});
+        for prompt in [triage_prompt(&problem), analysis_prompt(&problem, false)] {
+            for secret in ["alpha", "bravo", "charlie", "delta", "zulu", "echo"] {
+                assert!(!prompt.contains(secret), "secret {secret} leaked: {prompt}");
+            }
+            assert!(prompt.contains("[redacted]"), "{prompt}");
+        }
     }
 
     #[test]

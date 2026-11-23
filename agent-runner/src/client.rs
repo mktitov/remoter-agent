@@ -497,6 +497,14 @@ pub struct DiagnosticFinding {
     pub actions: Vec<DiagnosticAction>,
 }
 
+fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiagnosticAction {
@@ -514,7 +522,7 @@ pub struct DiagnosticAction {
     pub round: u32,
     #[serde(default)]
     pub payload: serde_json::Value,
-    #[serde(default, alias = "approvedWritablePaths")]
+    #[serde(default, alias = "approvedWritablePaths", deserialize_with = "null_default")]
     pub writable_paths: Vec<String>,
     #[serde(default, alias = "approvedTimeoutSecs")]
     pub timeout_secs: Option<u64>,
@@ -551,7 +559,7 @@ pub struct ClaimedDiagnosticAction {
     pub action: Option<DiagnosticAction>,
     pub attempt: Option<DiagnosticAttempt>,
     #[serde(default)]
-    pub claim_token: String,
+    pub claim_token: Option<String>,
     #[serde(default)]
     pub blocked_reason: Option<String>,
 }
@@ -935,10 +943,6 @@ impl RemoterClient {
             self.base_url
         ))
         .await
-    }
-
-    pub async fn diagnostic_finding_by_id(&self, finding_id: i32) -> Result<DiagnosticFinding, ClientError> {
-        self.diagnostic_finding(&finding_id.to_string()).await
     }
 
     pub async fn pending_diagnostic_findings(&self) -> Result<Vec<DiagnosticFinding>, ClientError> {
@@ -1417,7 +1421,8 @@ mod tests {
             .await;
         let client = RemoterClient::new(&server.uri(), "token", None);
         let claimed = client.claim_diagnostic_action().await.unwrap();
-        assert_eq!(claimed.claim_token, "lease-token");
+        assert_eq!(claimed.claim_token.as_deref(), Some("lease-token"));
+        let claim_token = claimed.claim_token.clone().unwrap();
         let action = claimed.action.unwrap();
         assert_eq!(action.approved_objective.as_deref(), Some("approved objective"));
         assert_eq!(action.approved_risk.as_deref(), Some("approved risk"));
@@ -1426,7 +1431,7 @@ mod tests {
         assert_eq!(claimed.attempt.unwrap().id, 51);
 
         Mock::given(method("GET"))
-            .and(path("/api/v1/agent/diagnostic-findings/41"))
+            .and(path("/api/v1/agent/diagnostic-findings/finding-fp"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "id": 41,
                 "fingerprint": "finding-fp",
@@ -1436,7 +1441,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let finding = client.diagnostic_finding_by_id(41).await.unwrap();
+        let finding = client.diagnostic_finding("finding-fp").await.unwrap();
         assert_eq!(finding.fingerprint, "finding-fp");
 
         Mock::given(method("POST"))
@@ -1459,7 +1464,7 @@ mod tests {
             .diagnostic_attempt_progress(
                 51,
                 &DiagnosticAttemptProgress {
-                    claim_token: claimed.claim_token.clone(),
+                    claim_token: claim_token.clone(),
                     session_id: Some("session-1".to_string()),
                     transcript: vec![serde_json::json!({"seq": 0})],
                     truncated: false,
@@ -1495,7 +1500,7 @@ mod tests {
             .diagnostic_attempt_finish(
                 51,
                 &DiagnosticAttemptFinish {
-                    claim_token: claimed.claim_token,
+                    claim_token,
                     status: "succeeded".to_string(),
                     session_id: Some("session-1".to_string()),
                     transcript: Vec::new(),
@@ -1526,7 +1531,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "action": null,
                 "attempt": null,
-                "claimToken": "",
+                "claimToken": null,
                 "blockedReason": "budget_exhausted"
             })))
             .expect(1)
@@ -1536,6 +1541,16 @@ mod tests {
         let claimed = client.claim_diagnostic_action().await.unwrap();
         assert!(claimed.action.is_none());
         assert!(claimed.attempt.is_none());
+        assert_eq!(claimed.claim_token, None);
         assert_eq!(claimed.blocked_reason.as_deref(), Some("budget_exhausted"));
+    }
+
+    #[test]
+    fn nullable_approved_writable_paths_decode_as_empty() {
+        let action: DiagnosticAction = serde_json::from_value(serde_json::json!({
+            "approvedWritablePaths": null
+        }))
+        .unwrap();
+        assert!(action.writable_paths.is_empty());
     }
 }
