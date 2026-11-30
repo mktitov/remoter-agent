@@ -240,6 +240,7 @@ impl AgentDriver for AcpDriver {
                             resumed = true;
                             (SessionId::from(id), adv)
                         }
+                        Err(e) if doctor_write => return Err(e),
                         Err(e) => {
                             tracing::warn!(session_id = %id, error = %e, "session resume failed; starting fresh");
                             new_session(&cx, &cwd, &mcp_servers).await?

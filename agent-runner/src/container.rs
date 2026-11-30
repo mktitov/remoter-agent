@@ -555,7 +555,7 @@ impl Drop for DoctorContainer {
         if !self.name.is_empty() {
             let _ = std::process::Command::new(&self.docker)
                 .args(["rm", "-f", &self.name])
-                .output();
+                .spawn();
         }
     }
 }
@@ -605,8 +605,9 @@ pub async fn start_doctor(spec: DoctorContainerSpec<'_>) -> Result<DoctorContain
 
 /// `<docker> <args>` to success; stderr becomes a transient driver error.
 pub(crate) async fn docker(docker: &str, args: &[String]) -> Result<String, DriverError> {
-    let out = tokio::process::Command::new(docker)
-        .args(args)
+    let mut command = tokio::process::Command::new(docker);
+    command.args(args).kill_on_drop(true);
+    let out = command
         .output()
         .await
         .map_err(|e| DriverError::Transient(format!("docker {}: {e}", args.join(" "))))?;
@@ -622,7 +623,9 @@ pub(crate) async fn docker(docker: &str, args: &[String]) -> Result<String, Driv
 
 /// Teardown-style docker call: logged at debug, never returned.
 async fn docker_fire_and_forget(docker: &str, args: &[&str]) {
-    match tokio::process::Command::new(docker).args(args).output().await {
+    let mut command = tokio::process::Command::new(docker);
+    command.args(args).kill_on_drop(true);
+    match command.output().await {
         Ok(o) if o.status.success() => {}
         Ok(o) => tracing::debug!(
             "docker {}: {}",

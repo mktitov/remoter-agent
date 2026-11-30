@@ -367,6 +367,30 @@ async fn unknown_session_falls_back_to_fresh_session() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[tokio::test]
+async fn doctor_write_resume_failure_never_starts_fresh_session() {
+    let dir = test_dir("doctor-write-resume-failure");
+    let capture = dir.join("capture.jsonl");
+    let mut run_spec = spec(
+        &dir,
+        "doctor",
+        Some("gone-session".to_string()),
+        vec![("FAKE_AGENT_CAPTURE".to_string(), capture.to_string_lossy().to_string())],
+        vec![],
+    );
+    run_spec.doctor = Some(remoter_agent::driver::DoctorRunOptions { read_only: false });
+    let error = driver().run(run_spec).await.unwrap_err();
+    assert!(matches!(error.source, DriverError::Transient(_)), "{error}");
+    let events = read_capture(&capture);
+    assert!(events.iter().any(|event| event.get("session_resume").is_some()));
+    assert!(
+        events.iter().all(|event| event.get("session_new").is_none()),
+        "{events:?}"
+    );
+    assert!(events.iter().all(|event| event.get("prompt").is_none()), "{events:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// In-attempt fallback (spec §5.4): the resume itself succeeded, but the
 /// first prompt on the resumed session fails (task 11: the provider rejects
 /// the ~60 MB session's compaction payload) — the driver retries the prompt

@@ -371,9 +371,9 @@ impl Worker {
     async fn finish_analysis(&mut self, mut problem: QueuedProblem, response: AnalysisResponse) {
         let existing_backend_finding =
             problem.finding_id.is_some() || problem.placeholder_created || problem.pending_verification;
-        problem.pending_verification = false;
         let outcome = match response.outcome {
             AnalysisOutcome::NotImportant if problem.source.is_log() && !existing_backend_finding => {
+                problem.pending_verification = false;
                 self.complete(problem);
                 return;
             }
@@ -387,6 +387,7 @@ impl Worker {
                 self.comment_on_source(&problem, &finding).await;
                 problem.finding_id = finding.id;
                 problem.remediation_round = finding.remediation_round;
+                problem.pending_verification = false;
                 self.complete(problem);
             }
             Err(error) => {
@@ -411,10 +412,12 @@ impl Worker {
 
     async fn model_failure(&mut self, problem: &QueuedProblem, bucket: TokenBucket, failure: CallFailure) {
         {
+            let mut problem = problem.clone();
+            problem.session_id = failure.session_id.clone().or(problem.session_id);
             let mut state = self.state.lock().expect("Doctor state poisoned");
             state.analysis_failure(failure.class, &self.config.doctor, Utc::now());
             state.last_error = Some(model::sanitize(&failure.message));
-            state.requeue(problem.clone());
+            state.requeue(problem);
             let _ = self.persist(&state);
         }
         let reason = if failure.class == FailureClass::AuthOrQuota {
@@ -470,15 +473,23 @@ impl Worker {
     async fn blocked_finding(&self, reason: &str) {
         let now = Utc::now();
         let should_create = {
-            let mut state = self.state.lock().expect("Doctor state poisoned");
-            let should_create = state.mark_system_finding(reason, now);
-            let _ = self.persist(&state);
-            should_create
+            let state = self.state.lock().expect("Doctor state poisoned");
+            state
+                .daily_system_findings
+                .get(reason)
+                .is_none_or(|day| *day != now.date_naive())
         };
         if should_create {
             let (fingerprint, body) = model::system_finding(reason, now.date_naive());
-            if let Err(error) = self.client.put_diagnostic_finding(&fingerprint, &body).await {
-                tracing::warn!(target: "remoter_agent::doctor", %error, "could not create blocked Doctor system finding");
+            match self.client.put_diagnostic_finding(&fingerprint, &body).await {
+                Ok(_) => {
+                    let mut state = self.state.lock().expect("Doctor state poisoned");
+                    state.mark_system_finding(reason, now);
+                    let _ = self.persist(&state);
+                }
+                Err(error) => {
+                    tracing::warn!(target: "remoter_agent::doctor", %error, "could not create blocked Doctor system finding");
+                }
             }
         }
     }
@@ -769,8 +780,7 @@ impl Worker {
             }
             Err(failure) => {
                 problem.session_id = failure.session_id.clone().or(problem.session_id);
-                let mut unknown = matches!(failure.class, FailureClass::Timeout | FailureClass::ProcessLost)
-                    || self.cancel.is_cancelled();
+                let mut unknown = true;
                 let (transcript, truncated) = self.transcript(problem.log_id);
                 let finished = self
                     .client
@@ -843,16 +853,19 @@ impl Worker {
             )
             .await;
         match result {
-            Ok(outcome) => match model::parse_analysis(&outcome.text) {
-                Ok(response) => {
-                    self.model_success();
-                    self.finish_analysis(problem, response).await;
+            Ok(outcome) => {
+                problem.session_id = outcome.session_id.clone().or(problem.session_id);
+                match model::parse_analysis(&outcome.text) {
+                    Ok(response) => {
+                        self.model_success();
+                        self.finish_analysis(problem, response).await;
+                    }
+                    Err(error) => {
+                        self.protocol_failure(problem, TokenBucket::Analysis, outcome, error.to_string())
+                            .await;
+                    }
                 }
-                Err(error) => {
-                    self.protocol_failure(problem, TokenBucket::Analysis, outcome, error.to_string())
-                        .await;
-                }
-            },
+            }
             Err(failure) => self.model_failure(&problem, TokenBucket::Analysis, failure).await,
         }
     }
@@ -932,20 +945,37 @@ impl Worker {
         write: Option<(i32, String, Option<&WriteScope>)>,
     ) -> Result<RunOutcome, CallFailure> {
         let attempt_id = write.as_ref().map(|(id, _, _)| *id).unwrap_or(log_id);
-        let runtime = match sandbox::start(
+        let startup = sandbox::start(
             &self.config,
             attempt_id,
             read_only,
             write.as_ref().and_then(|(_, _, scope)| *scope),
-        )
+        );
+        tokio::pin!(startup);
+        let runtime = match tokio::time::timeout(timeout, async {
+            tokio::select! {
+                result = startup => result,
+                _ = self.cancel.cancelled() => Err(anyhow::anyhow!("Doctor sandbox startup cancelled")),
+            }
+        })
         .await
         {
-            Ok(runtime) => runtime,
-            Err(error) => {
+            Ok(Ok(runtime)) => runtime,
+            Ok(Err(error)) => {
                 self.charge(bucket, None, None);
                 return Err(CallFailure {
                     message: error.to_string(),
                     class: FailureClass::Infrastructure,
+                    session_id: resume_session.clone(),
+                    input_tokens: None,
+                    output_tokens: None,
+                });
+            }
+            Err(_) => {
+                self.charge(bucket, None, None);
+                return Err(CallFailure {
+                    message: format!("Doctor sandbox startup timed out after {}s", timeout.as_secs()),
+                    class: FailureClass::Timeout,
                     session_id: resume_session.clone(),
                     input_tokens: None,
                     output_tokens: None,
@@ -1026,7 +1056,26 @@ impl Worker {
         })
         .await;
         drop(run);
-        runtime.teardown().await;
+        let teardown = runtime.teardown();
+        tokio::pin!(teardown);
+        if tokio::time::timeout(timeout, async {
+            tokio::select! {
+                _ = teardown => {}
+                _ = self.cancel.cancelled() => {}
+            }
+        })
+        .await
+        .is_err()
+        {
+            self.charge(bucket, None, None);
+            return Err(CallFailure {
+                message: format!("Doctor sandbox teardown timed out after {}s", timeout.as_secs()),
+                class: FailureClass::Timeout,
+                session_id: None,
+                input_tokens: None,
+                output_tokens: None,
+            });
+        }
         let result = match result {
             Ok(result) => result,
             Err(_) => {
@@ -1248,10 +1297,29 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct PermanentWriteDriver {
+        marker: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentDriver for PermanentWriteDriver {
+        async fn run(&self, _spec: RunSpec) -> Result<RunOutcome, RunFailure> {
+            std::fs::write(&self.marker, "mutation").unwrap();
+            Err(RunFailure {
+                source: DriverError::Permanent("agent ended the turn with no output".to_string()),
+                session_id: Some("session-1".to_string()),
+                input_tokens: Some(1),
+                output_tokens: Some(2),
+            })
+        }
+    }
+
     #[derive(Clone, Default)]
     struct ScriptedDriver {
         outcomes: Arc<Mutex<std::collections::VecDeque<String>>>,
         read_only_calls: Arc<Mutex<Vec<bool>>>,
+        prompts: Arc<Mutex<Vec<String>>>,
     }
 
     impl ScriptedDriver {
@@ -1259,6 +1327,7 @@ mod tests {
             Self {
                 outcomes: Arc::new(Mutex::new(outcomes.into_iter().collect())),
                 read_only_calls: Arc::new(Mutex::new(Vec::new())),
+                prompts: Arc::new(Mutex::new(Vec::new())),
             }
         }
     }
@@ -1268,6 +1337,7 @@ mod tests {
         async fn run(&self, spec: RunSpec) -> Result<RunOutcome, RunFailure> {
             let read_only = spec.doctor.expect("Doctor run options").read_only;
             self.read_only_calls.lock().unwrap().push(read_only);
+            self.prompts.lock().unwrap().push(spec.prompt);
             let text = self.outcomes.lock().unwrap().pop_front().expect("scripted outcome");
             Ok(RunOutcome {
                 session_id: Some("session-1".to_string()),
@@ -1308,6 +1378,37 @@ mod tests {
             cancel: CancellationToken::new(),
         };
         (worker, state, active_runs)
+    }
+
+    fn sandbox_worker(dir: &Path, server_url: &str, driver: Arc<dyn AgentDriver>) -> (Worker, SharedState, PathBuf) {
+        let source = dir.join("source");
+        let scratch = dir.join("scratch");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        let toml = format!(
+            "api_url = \"{server_url}\"\nworkspace_root = \"{}\"\n\n[execution]\nmode = \"bwrap\"\n\n[doctor]\nwrite_enabled = true\nsource_dir = \"{}\"\nallowed_write_roots = [\"{}\"]\ntriage_daily_token_budget = 100\nanalysis_daily_token_budget = 100\nremediation_daily_token_budget = 100\ndaily_write_round_budget = 1\n\n[driver]\nkind = \"stub\"",
+            dir.display(),
+            source.display(),
+            scratch.display()
+        );
+        let config = Arc::new(Config::from_toml_str(&toml, Some("token".to_string())).unwrap());
+        let log_store = LogStore::new(&crate::config::LogsConfig {
+            dir: Some(dir.join("logs")),
+            retention_days: 7,
+        })
+        .unwrap();
+        let state = Arc::new(Mutex::new(DoctorState::default()));
+        let worker = Worker {
+            config,
+            client: RemoterClient::new(server_url, "token", None),
+            driver,
+            log_store,
+            state: state.clone(),
+            active_runs: Arc::new(Mutex::new(HashSet::new())),
+            path: dir.join("doctor-state.json"),
+            cancel: CancellationToken::new(),
+        };
+        (worker, state, scratch)
     }
 
     #[tokio::test]
@@ -1478,6 +1579,268 @@ mod tests {
         assert_eq!(state.analysis_tokens_used, 3);
         assert!(!state.recent[&problem.fingerprint].pending_verification);
         drop(state);
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn permanent_write_failure_opens_circuit_and_preserves_session() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/agent/diagnostic-attempts/51/progress"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/agent/diagnostic-attempts/51/finish"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fingerprint": "blocked"
+            })))
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-permanent-{}", std::process::id()));
+        let marker = dir.join("mutation");
+        let (mut worker, state, scratch) = sandbox_worker(
+            &dir,
+            &server.uri(),
+            Arc::new(PermanentWriteDriver { marker: marker.clone() }),
+        );
+        let mut problem = QueuedProblem::new(
+            ProblemSource::Report,
+            "title".to_string(),
+            "excerpt".to_string(),
+            None,
+            None,
+            Utc::now(),
+            -1,
+        );
+        problem.finding_id = Some(41);
+        state
+            .lock()
+            .unwrap()
+            .recent
+            .insert(problem.fingerprint.clone(), problem.clone());
+        let action = DiagnosticAction {
+            id: 31,
+            finding_id: Some(41),
+            kind: "daemonOperation".to_string(),
+            round: 0,
+            payload: serde_json::json!({"objective": "repair", "risk": "low"}),
+            writable_paths: vec![scratch.to_string_lossy().into_owned()],
+            timeout_secs: Some(60),
+            ..Default::default()
+        };
+        let attempt = DiagnosticAttempt {
+            id: 51,
+            action_id: 31,
+            attempt: 1,
+            status: "running".to_string(),
+            ..Default::default()
+        };
+        let finding = DiagnosticFinding {
+            id: Some(41),
+            fingerprint: problem.fingerprint.clone(),
+            source: "report".to_string(),
+            title: "title".to_string(),
+            source_excerpt: Some("excerpt".to_string()),
+            occurrences: 1,
+            ..Default::default()
+        };
+        worker
+            .remediate(action, attempt, "lease-token".to_string(), finding)
+            .await;
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "mutation");
+        let mut state = state.lock().unwrap();
+        assert_eq!(state.write_circuit, WriteCircuit::Open);
+        assert_eq!(
+            state.recent[&problem.fingerprint].session_id.as_deref(),
+            Some("session-1")
+        );
+        assert_eq!(
+            state.begin_write(
+                ActiveWrite {
+                    attempt_id: 99,
+                    action_id: 99,
+                    fingerprint: "next".to_string(),
+                    source_task_id: None,
+                    started_at: Utc::now(),
+                },
+                &worker.config.doctor,
+                Utc::now(),
+            ),
+            BeginWrite::Blocked("write_circuit_open".to_string())
+        );
+        drop(state);
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hanging_container_teardown_times_out_and_opens_circuit() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fingerprint": "blocked"
+            })))
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-hanging-rm-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let docker = dir.join("docker.sh");
+        crate::testutil::write_executable_script(
+            &docker,
+            "#!/bin/sh\ncase \"$1\" in run) exit 0 ;; *) sleep 30 ;; esac\n",
+        );
+        let driver = CountDriver::default();
+        let (mut worker, state, scratch) = sandbox_worker(&dir, &server.uri(), Arc::new(driver.clone()));
+        {
+            let config = Arc::get_mut(&mut worker.config).unwrap();
+            config.execution.mode = crate::config::ExecutionMode::Container;
+            config.execution.docker_binary = docker.to_string_lossy().into_owned();
+            config.doctor.container_image = Some("doctor:test".to_string());
+        }
+        let mut problem = QueuedProblem::new(
+            ProblemSource::Report,
+            "title".to_string(),
+            "excerpt".to_string(),
+            None,
+            None,
+            Utc::now(),
+            -1,
+        );
+        problem.finding_id = Some(41);
+        state
+            .lock()
+            .unwrap()
+            .recent
+            .insert(problem.fingerprint.clone(), problem.clone());
+        let action = DiagnosticAction {
+            id: 31,
+            finding_id: Some(41),
+            kind: "daemonOperation".to_string(),
+            round: 0,
+            payload: serde_json::json!({"objective": "repair", "risk": "low"}),
+            writable_paths: vec![scratch.to_string_lossy().into_owned()],
+            timeout_secs: Some(1),
+            ..Default::default()
+        };
+        let attempt = DiagnosticAttempt {
+            id: 51,
+            action_id: 31,
+            attempt: 1,
+            status: "running".to_string(),
+            ..Default::default()
+        };
+        let finding = DiagnosticFinding {
+            id: Some(41),
+            fingerprint: problem.fingerprint,
+            source: "report".to_string(),
+            title: "title".to_string(),
+            source_excerpt: Some("excerpt".to_string()),
+            occurrences: 1,
+            ..Default::default()
+        };
+        worker
+            .remediate(action, attempt, "lease-token".to_string(), finding)
+            .await;
+        assert_eq!(driver.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(state.lock().unwrap().write_circuit, WriteCircuit::Open);
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn hanging_container_start_times_out_before_model_call() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fingerprint": "blocked"
+            })))
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-hanging-docker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let docker = dir.join("docker.sh");
+        crate::testutil::write_executable_script(&docker, "#!/bin/sh\nsleep 30\n");
+        let driver = CountDriver::default();
+        let (mut worker, state, scratch) = sandbox_worker(&dir, &server.uri(), Arc::new(driver.clone()));
+        {
+            let config = Arc::get_mut(&mut worker.config).unwrap();
+            config.execution.mode = crate::config::ExecutionMode::Container;
+            config.execution.docker_binary = docker.to_string_lossy().into_owned();
+            config.doctor.container_image = Some("doctor:test".to_string());
+        }
+        let mut problem = QueuedProblem::new(
+            ProblemSource::Report,
+            "title".to_string(),
+            "excerpt".to_string(),
+            None,
+            None,
+            Utc::now(),
+            -1,
+        );
+        problem.finding_id = Some(41);
+        state
+            .lock()
+            .unwrap()
+            .recent
+            .insert(problem.fingerprint.clone(), problem.clone());
+        let action = DiagnosticAction {
+            id: 31,
+            finding_id: Some(41),
+            kind: "daemonOperation".to_string(),
+            round: 0,
+            payload: serde_json::json!({"objective": "repair", "risk": "low"}),
+            writable_paths: vec![scratch.to_string_lossy().into_owned()],
+            timeout_secs: Some(1),
+            ..Default::default()
+        };
+        let attempt = DiagnosticAttempt {
+            id: 51,
+            action_id: 31,
+            attempt: 1,
+            status: "running".to_string(),
+            ..Default::default()
+        };
+        let finding = DiagnosticFinding {
+            id: Some(41),
+            fingerprint: problem.fingerprint,
+            source: "report".to_string(),
+            title: "title".to_string(),
+            source_excerpt: Some("excerpt".to_string()),
+            occurrences: 1,
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        worker
+            .remediate(action, attempt, "lease-token".to_string(), finding)
+            .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(driver.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(state.lock().unwrap().write_circuit, WriteCircuit::Open);
         drop(worker);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -1656,6 +2019,154 @@ mod tests {
         assert_eq!(entries.len(), 1000);
         assert_eq!(entries.first().unwrap()["text"], "message 5");
         assert_eq!(entries.last().unwrap()["text"], "message 1004");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn transcript_redacts_sensitive_structured_text() {
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-transcript-secret-{}", std::process::id()));
+        let store = LogStore::new(&crate::config::LogsConfig {
+            dir: Some(dir.clone()),
+            retention_days: 7,
+        })
+        .unwrap();
+        let logger = store.open_run(0, -1).unwrap();
+        logger.log(crate::logstore::NewLogEntry::message(
+            r#"{"password":"hunter2","authorization":"Basic zulu"}"#,
+        ));
+        let (entries, _) = read_transcript(&store, -1);
+        let text = entries[0]["text"].as_str().unwrap();
+        assert!(!text.contains("hunter2"));
+        assert!(!text.contains("zulu"));
+        assert!(text.contains("[redacted]"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn transient_verification_put_failure_keeps_verification_stage() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_json, method, path},
+        };
+
+        for source in [ProblemSource::Report, ProblemSource::DaemonLog] {
+            let server = MockServer::start().await;
+            let dir = std::env::temp_dir().join(format!(
+                "remoter-doctor-verification-retry-{}-{}",
+                source.as_str(),
+                std::process::id()
+            ));
+            let driver = ScriptedDriver::new([
+                "{\"outcome\":\"resolved\",\"verificationEvidence\":\"cargo test passed\"}".to_string(),
+            ]);
+            let (mut worker, state, _) = sandbox_worker(&dir, &server.uri(), Arc::new(driver.clone()));
+            let mut problem = QueuedProblem::new(
+                source,
+                "title".to_string(),
+                "excerpt".to_string(),
+                None,
+                None,
+                Utc::now(),
+                -1,
+            );
+            problem.finding_id = Some(41);
+            problem.placeholder_created = true;
+            problem.pending_verification = true;
+            let response = AnalysisResponse {
+                outcome: AnalysisOutcome::Resolved,
+                title: None,
+                body: None,
+                resolution: None,
+                severity: None,
+                actions: Vec::new(),
+                verification_evidence: Some(serde_json::json!("cargo test passed")),
+            };
+            let finding_path = format!("/api/v1/agent/diagnostic-findings/{}", problem.fingerprint);
+            let body = model::finding_body(&problem, "resolved", Some(&response));
+            Mock::given(method("PUT"))
+                .and(path(&finding_path))
+                .and(body_json(body.clone()))
+                .respond_with(ResponseTemplate::new(500))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(path(&finding_path))
+                .and(body_json(body))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": 41,
+                    "fingerprint": problem.fingerprint,
+                    "source": source.as_api_str(),
+                    "status": "resolved"
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            worker.finish_analysis(problem.clone(), response.clone()).await;
+            let pending_verification = if source == ProblemSource::Report {
+                state.lock().unwrap().report_queue[0].pending_verification
+            } else {
+                state.lock().unwrap().log_queue[0].pending_verification
+            };
+            assert!(pending_verification);
+            worker.process_next_problem().await;
+            let prompts = driver.prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 1);
+            assert!(
+                prompts[0].contains("single approved remediation round has finished"),
+                "{source:?}"
+            );
+            assert!(!state.lock().unwrap().recent[&problem.fingerprint].pending_verification);
+            drop(prompts);
+            drop(worker);
+            std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_system_finding_is_retried_after_transient_failure() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let server = MockServer::start().await;
+        let (fingerprint, _) = model::system_finding("budget_exhausted", Utc::now().date_naive());
+        let finding_path = format!("/api/v1/agent/diagnostic-findings/{fingerprint}");
+        Mock::given(method("PUT"))
+            .and(path(&finding_path))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path(&finding_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fingerprint": "blocked"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-blocked-retry-{}", std::process::id()));
+        let (worker, state, _) = blocked_worker(&dir, &server.uri(), false);
+        worker.blocked_finding("budget_exhausted").await;
+        worker.blocked_finding("budget_exhausted").await;
+        let put_requests = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.method == "PUT")
+            .count();
+        assert_eq!(put_requests, 2);
+        assert!(
+            state
+                .lock()
+                .unwrap()
+                .daily_system_findings
+                .contains_key("budget_exhausted")
+        );
+        drop(worker);
         std::fs::remove_dir_all(dir).ok();
     }
 

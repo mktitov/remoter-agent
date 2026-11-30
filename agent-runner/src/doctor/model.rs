@@ -56,6 +56,19 @@ pub fn parse_analysis(text: &str) -> anyhow::Result<AnalysisResponse> {
         "resolved" => AnalysisOutcome::Resolved,
         other => anyhow::bail!("invalid Doctor analysis outcome {other:?}"),
     };
+    if let Some(severity) = raw.severity.as_deref()
+        && !matches!(severity, "info" | "warning" | "error" | "critical")
+    {
+        anyhow::bail!("invalid Doctor severity {severity:?}");
+    }
+    if outcome == AnalysisOutcome::NotImportant
+        && raw
+            .resolution
+            .as_deref()
+            .is_none_or(|resolution| resolution.trim().is_empty())
+    {
+        anyhow::bail!("Doctor notImportant outcome requires a non-empty resolution");
+    }
     if outcome == AnalysisOutcome::Resolved && !has_evidence(raw.verification_evidence.as_ref()) {
         anyhow::bail!("Doctor resolved outcome requires non-empty verificationEvidence");
     }
@@ -91,7 +104,7 @@ fn has_evidence(evidence: Option<&serde_json::Value>) -> bool {
         Some(serde_json::Value::String(value)) => !value.trim().is_empty(),
         Some(serde_json::Value::Array(values)) => !values.is_empty(),
         Some(serde_json::Value::Object(values)) => !values.is_empty(),
-        Some(_) => true,
+        Some(serde_json::Value::Bool(_) | serde_json::Value::Number(_)) => false,
     }
 }
 
@@ -406,11 +419,39 @@ pub fn sanitize_value(value: serde_json::Value) -> serde_json::Value {
         serde_json::Value::Object(values) => serde_json::Value::Object(
             values
                 .into_iter()
-                .map(|(key, value)| (key, sanitize_value(value)))
+                .map(|(key, value)| {
+                    let value = if sensitive_key(&key) {
+                        match value {
+                            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+                                value
+                            }
+                            _ => serde_json::Value::String("[redacted]".to_string()),
+                        }
+                    } else {
+                        sanitize_value(value)
+                    };
+                    (key, value)
+                })
                 .collect(),
         ),
         other => other,
     }
+}
+
+fn sensitive_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "apikey",
+        "api_key",
+        "cookie",
+        "authorization",
+    ]
+    .iter()
+    .any(|sensitive| key.contains(sensitive))
 }
 
 pub fn report_problems(report: &str) -> Vec<(String, String)> {
@@ -527,6 +568,15 @@ mod tests {
     }
 
     #[test]
+    fn invalid_severity_dismissal_and_scalar_evidence_are_protocol_errors() {
+        assert!(parse_analysis("{\"outcome\":\"needsAction\",\"severity\":\"high\",\"actions\":[{\"key\":\"bug\",\"kind\":\"createTask\",\"title\":\"Bug\",\"description\":\"details\"}]}").is_err());
+        assert!(parse_analysis("{\"outcome\":\"notImportant\"}").is_err());
+        assert!(parse_analysis("{\"outcome\":\"resolved\",\"verificationEvidence\":false}").is_err());
+        assert!(parse_analysis("{\"outcome\":\"resolved\",\"verificationEvidence\":0}").is_err());
+        assert!(parse_analysis("{\"outcome\":\"notImportant\",\"resolution\":\"expected retry\"}").is_ok());
+    }
+
+    #[test]
     fn report_placeholder_precedes_analysis_and_carries_source_links() {
         let problem = QueuedProblem::new(
             ProblemSource::Report,
@@ -560,6 +610,31 @@ mod tests {
         assert_eq!(problem.source.as_str(), "daemon_log");
         assert_eq!(ProblemSource::from_api_str("acpLog"), ProblemSource::AcpLog);
         assert_eq!(ProblemSource::from_api_str("daemonLog"), ProblemSource::DaemonLog);
+    }
+
+    #[test]
+    fn backend_evidence_is_redacted_by_sensitive_object_keys() {
+        let mut problem = QueuedProblem::new(
+            ProblemSource::Report,
+            "title".to_string(),
+            "excerpt".to_string(),
+            None,
+            None,
+            Utc::now(),
+            -1,
+        );
+        problem.evidence = serde_json::json!({
+            "password": "hunter2",
+            "nested": [{"authorization": "Basic zulu"}],
+            "ordinary": "safe"
+        });
+        let body = finding_body(&problem, "needsAction", None);
+        assert_eq!(body["evidence"]["password"], "[redacted]");
+        assert_eq!(body["evidence"]["nested"][0]["authorization"], "[redacted]");
+        assert_eq!(body["evidence"]["ordinary"], "safe");
+        let serialized = body.to_string();
+        assert!(!serialized.contains("hunter2"));
+        assert!(!serialized.contains("zulu"));
     }
 
     #[test]

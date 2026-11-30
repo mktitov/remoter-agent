@@ -373,7 +373,11 @@ pub async fn execute(rc: RunContext) {
         let (logger, _log_guard) = match rc.log_store.open_run(task_id, run.id) {
             Ok(run_logger) => {
                 let guard = RunLogGuard::new(rc.log_store.clone(), task_id, run.id);
-                (SessionLogger::new(run_logger), Some(guard))
+                let doctor = rc.doctor.clone();
+                let logger = SessionLogger::with_error_handler(run_logger, move |error| {
+                    doctor.ingest_acp_error(task_id, run.id, &error);
+                });
+                (logger, Some(guard))
             }
             Err(e) => {
                 tracing::warn!(
@@ -431,6 +435,7 @@ pub async fn execute(rc: RunContext) {
                 finish_failed(&rc.client, task_id, run.id, "cancelled (human intervention or daemon shutdown)".to_string(), None, None).await;
                 tracing::info!(task_id, run_id = run.id, "run cancelled");
                 rollback(&rc).await;
+                collect_doctor_report(&rc, run.id).await;
                 return;
             }
             // Resume only on attempt 1 (spec §5.4): a retry after a failure

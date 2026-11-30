@@ -99,6 +99,21 @@ pub async fn start(
     scope: Option<&WriteScope>,
 ) -> anyhow::Result<DoctorRuntime> {
     let agent_home = config.execution.agent_home(&config.workspace_root);
+    let source = config.doctor.source_dir.canonicalize().map_err(|error| {
+        anyhow::anyhow!(
+            "cannot canonicalize doctor.source_dir {}: {error}",
+            config.doctor.source_dir.display()
+        )
+    })?;
+    std::fs::create_dir_all(&agent_home)?;
+    let agent_home = agent_home.canonicalize()?;
+    if agent_home.starts_with(&source) || source.starts_with(&agent_home) {
+        anyhow::bail!(
+            "execution.agent_home {} overlaps doctor.source_dir {}; source would be writable",
+            agent_home.display(),
+            source.display()
+        );
+    }
     if config.driver.kind == "kimi-acp" {
         crate::driver::kimi_config::provision(&config.driver.kimi_config, &agent_home, attempt_id)
             .map_err(anyhow::Error::msg)?;
@@ -233,5 +248,28 @@ mod tests {
             assert!(error.contains("read-only source"), "{error}");
         }
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn agent_home_cannot_alias_source_in_bwrap_or_container() {
+        for mode in ["bwrap", "container"] {
+            let dir = std::env::temp_dir().join(format!("remoter-doctor-home-overlap-{mode}-{}", std::process::id()));
+            let source = dir.join("source");
+            std::fs::create_dir_all(&source).unwrap();
+            let toml = format!(
+                "api_url = \"http://localhost\"\nworkspace_root = \"{}\"\n\n[execution]\nmode = \"{}\"\nagent_home = \"{}\"\n\n[doctor]\nsource_dir = \"{}\"\ncontainer_image = \"doctor:test\"\n\n[driver]\nkind = \"stub\"",
+                dir.display(),
+                mode,
+                source.display(),
+                source.display()
+            );
+            let config = Config::from_toml_str(&toml, Some("token".to_string())).unwrap();
+            let error = match start(&config, 1, true, None).await {
+                Ok(_) => panic!("{mode}: overlapping agent_home was accepted"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("overlaps doctor.source_dir"), "{mode}: {error}");
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
 }
