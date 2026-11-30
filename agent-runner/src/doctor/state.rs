@@ -742,7 +742,6 @@ pub fn state_path(workspace_root: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     fn config() -> DoctorConfig {
         DoctorConfig {
@@ -762,7 +761,7 @@ mod tests {
     }
 
     fn now() -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(2026, 11, 23, 12, 0, 0).unwrap()
+        Utc::now()
     }
 
     fn active() -> ActiveWrite {
@@ -993,7 +992,7 @@ mod tests {
         assert_eq!(state.analysis_circuit, AnalysisCircuit::Open);
         assert!(!state.analysis_half_open_probe);
         assert_eq!(
-            state.begin_call(TokenBucket::Analysis, &config, probe_time),
+            state.begin_call(TokenBucket::Analysis, &config, Utc::now()),
             BeginCall::Blocked("analysis_circuit_open".to_string())
         );
         assert!(matches!(
