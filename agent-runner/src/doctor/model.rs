@@ -290,6 +290,7 @@ pub fn finding_body(problem: &QueuedProblem, outcome: &str, response: Option<&An
 
 pub fn placeholder_body(problem: &QueuedProblem, blocked_reason: Option<&str>) -> serde_json::Value {
     let mut body = finding_body(problem, "analyzing", None);
+    body["severity"] = serde_json::Value::String("info".to_string());
     body["analysisPending"] = serde_json::Value::Bool(true);
     if let Some(reason) = blocked_reason {
         body["analysisError"] = serde_json::Value::String(reason.to_string());
@@ -589,6 +590,7 @@ mod tests {
         );
         let body = placeholder_body(&problem, Some("budget_exhausted"));
         assert_eq!(body["outcome"], "analyzing");
+        assert_eq!(body["severity"], "info");
         assert_eq!(body["sourceTaskId"], 280);
         assert_eq!(body["sourceRunId"], 1665);
         assert_eq!(body["analysisError"], "budget_exhausted");

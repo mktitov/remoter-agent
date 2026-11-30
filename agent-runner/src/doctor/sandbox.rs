@@ -120,32 +120,33 @@ pub async fn start(
     }
     let writable_paths = scope.map(|scope| scope.writable_paths.clone()).unwrap_or_default();
     match config.execution.mode {
-        ExecutionMode::Host => {
-            let _ = read_only;
-            anyhow::bail!("Doctor host mode is forbidden; use execution.mode = \"bwrap\" or \"container\"")
-        }
-        ExecutionMode::Bwrap => Ok(DoctorRuntime {
-            exec: ExecEnv::Bwrap(BwrapExec {
-                launcher: std::env::current_exe().unwrap_or_else(|_| "remoter-agent".into()),
-                bwrap: config.execution.bwrap_binary.clone(),
-                slirp4netns: config.execution.slirp4netns_binary.clone(),
-                agent_home,
-                state_root: config.workspace_root.join("bwrap"),
-                devenv: false,
-                retained_commands: Vec::new(),
-                sessions_dir: config
-                    .driver
-                    .sessions_dir
-                    .clone()
-                    .unwrap_or_else(|| config.workspace_root.join("agent-home/.kimi-code/sessions")),
-                api_url: crate::bwrap::api_url(&config.api_url),
-                doctor: Some(DoctorBwrap {
-                    writable_paths,
-                    read_only_paths: Vec::new(),
+        ExecutionMode::Host | ExecutionMode::Bwrap => {
+            if config.execution.mode == ExecutionMode::Host && !read_only {
+                anyhow::bail!("Doctor host write is forbidden; host analysis runs read-only through bwrap");
+            }
+            Ok(DoctorRuntime {
+                exec: ExecEnv::Bwrap(BwrapExec {
+                    launcher: std::env::current_exe().unwrap_or_else(|_| "remoter-agent".into()),
+                    bwrap: config.execution.bwrap_binary.clone(),
+                    slirp4netns: config.execution.slirp4netns_binary.clone(),
+                    agent_home,
+                    state_root: config.workspace_root.join("bwrap"),
+                    devenv: false,
+                    retained_commands: Vec::new(),
+                    sessions_dir: config
+                        .driver
+                        .sessions_dir
+                        .clone()
+                        .unwrap_or_else(|| config.workspace_root.join("agent-home/.kimi-code/sessions")),
+                    api_url: crate::bwrap::api_url(&config.api_url),
+                    doctor: Some(DoctorBwrap {
+                        writable_paths,
+                        read_only_paths: Vec::new(),
+                    }),
                 }),
-            }),
-            container: None,
-        }),
+                container: None,
+            })
+        }
         ExecutionMode::Container => {
             let image = config.doctor.container_image.as_deref().ok_or_else(|| {
                 anyhow::anyhow!("doctor.container_image is required when execution.mode = \"container\"")
@@ -271,5 +272,22 @@ mod tests {
             assert!(error.contains("overlaps doctor.source_dir"), "{mode}: {error}");
             std::fs::remove_dir_all(dir).ok();
         }
+    }
+
+    #[tokio::test]
+    async fn host_analysis_is_bwrap_read_only_but_host_write_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-host-read-only-{}", std::process::id()));
+        let source = dir.join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        let config = config(&dir, "host", &source);
+        let runtime = start(&config, 1, true, None).await.unwrap();
+        assert!(matches!(runtime.exec, ExecEnv::Bwrap(_)));
+        runtime.teardown().await;
+        let error = match start(&config, 2, false, None).await {
+            Ok(_) => panic!("host write was accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("host write is forbidden"), "{error}");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

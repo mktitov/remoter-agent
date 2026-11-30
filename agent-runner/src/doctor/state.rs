@@ -9,6 +9,8 @@ use sha2::{Digest, Sha256};
 
 use crate::doctor_config::{DoctorConfig, TokenBucket};
 
+const MAX_PENDING_PLACEHOLDERS: usize = 1000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProblemSource {
@@ -170,6 +172,8 @@ pub struct DoctorState {
     pub remediation_tokens_used: u64,
     pub write_rounds_used: u64,
     pub report_queue: VecDeque<QueuedProblem>,
+    #[serde(default)]
+    pub placeholder_queue: VecDeque<QueuedProblem>,
     pub log_queue: VecDeque<QueuedProblem>,
     pub recent: HashMap<String, QueuedProblem>,
     pub analysis_circuit: AnalysisCircuit,
@@ -180,6 +184,8 @@ pub struct DoctorState {
     pub write_circuit: WriteCircuit,
     pub consecutive_abnormal_writes: u32,
     pub active_write: Option<ActiveWrite>,
+    #[serde(default)]
+    pub write_claim_pending: bool,
     #[serde(default)]
     pub active_call: Option<ActiveCall>,
     pub applied_analysis_reset_generation: u64,
@@ -201,6 +207,7 @@ impl Default for DoctorState {
             remediation_tokens_used: 0,
             write_rounds_used: 0,
             report_queue: VecDeque::new(),
+            placeholder_queue: VecDeque::new(),
             log_queue: VecDeque::new(),
             recent: HashMap::new(),
             analysis_circuit: AnalysisCircuit::Closed,
@@ -211,6 +218,7 @@ impl Default for DoctorState {
             write_circuit: WriteCircuit::Closed,
             consecutive_abnormal_writes: 0,
             active_write: None,
+            write_claim_pending: false,
             active_call: None,
             applied_analysis_reset_generation: 0,
             applied_write_reset_generation: 0,
@@ -249,6 +257,11 @@ impl DoctorState {
             anyhow::bail!("unsupported Doctor state schema {}", state.schema_version);
         }
         state.rollover(now);
+        if state.write_claim_pending {
+            state.write_claim_pending = false;
+            state.write_circuit = WriteCircuit::Open;
+            state.last_error = Some("daemon restarted between write claim and launch; result is unknown".to_string());
+        }
         if state.active_write.take().is_some() {
             state.write_circuit = WriteCircuit::Open;
             state.last_error = Some("daemon restarted during a write round; result is unknown".to_string());
@@ -441,6 +454,7 @@ impl DoctorState {
         }
         self.write_rounds_used = self.write_rounds_used.saturating_add(1);
         self.active_write = Some(active);
+        self.write_claim_pending = false;
         BeginWrite::Allowed
     }
 
@@ -468,6 +482,7 @@ impl DoctorState {
             self.write_circuit = WriteCircuit::Closed;
             self.consecutive_abnormal_writes = 0;
             self.active_write = None;
+            self.write_claim_pending = false;
             self.last_error = None;
         }
     }
@@ -585,6 +600,22 @@ impl DoctorState {
         while self.flood_events.len() > history_limit {
             self.flood_events.pop_front();
         }
+        if problem.source == ProblemSource::Report {
+            if let Some(existing) = self
+                .placeholder_queue
+                .iter_mut()
+                .find(|queued| queued.fingerprint == problem.fingerprint)
+            {
+                existing.occurrences = existing.occurrences.saturating_add(1);
+                existing.last_seen_at = now;
+                existing.excerpt = problem.excerpt.clone();
+                push_sample(&mut existing.evidence, &existing.excerpt);
+            } else if self.placeholder_queue.len() < MAX_PENDING_PLACEHOLDERS {
+                let mut placeholder = problem.clone();
+                push_sample(&mut placeholder.evidence, &placeholder.excerpt);
+                self.placeholder_queue.push_back(placeholder);
+            }
+        }
         if let Some(active) = self
             .active_call
             .as_mut()
@@ -654,6 +685,8 @@ impl DoctorState {
         let mut problem = problem.clone();
         self.merge_active(&mut problem);
         self.active_call = None;
+        self.placeholder_queue
+            .retain(|queued| queued.fingerprint != problem.fingerprint);
         self.recent.insert(problem.fingerprint.clone(), problem);
         if self.recent.len() > 1024 {
             let oldest = self

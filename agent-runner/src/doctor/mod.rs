@@ -151,7 +151,9 @@ impl DoctorHandle {
                     .state
                     .as_ref()
                     .map(|state| state.lock().expect("Doctor state poisoned"));
-                let conflicting = state.as_ref().is_some_and(|state| state.active_write.is_some());
+                let conflicting = state
+                    .as_ref()
+                    .is_some_and(|state| state.active_write.is_some() || state.write_claim_pending);
                 if !conflicting {
                     active_runs.insert(task_id);
                     drop(state);
