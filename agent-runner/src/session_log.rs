@@ -74,6 +74,10 @@ impl SessionLogger {
         self.log(NewLogEntry::error(text));
     }
 
+    pub fn log_retryable_error(&self, text: impl Into<String>) {
+        self.log(NewLogEntry::error(text));
+    }
+
     pub fn log_tool_call(&self, tool_id: impl Into<String>, kind: impl Into<String>, title: impl Into<String>) {
         self.log(NewLogEntry::tool_call(tool_id, kind, title));
     }
@@ -159,6 +163,30 @@ mod tests {
             entries
                 .iter()
                 .any(|entry| entry.text.as_deref() == Some("remoter-mcp is unavailable"))
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn retryable_errors_stay_in_the_run_log_without_notifying_doctor() {
+        let dir = std::env::temp_dir().join(format!("remoter-session-retry-{}", std::process::id()));
+        let store = crate::logstore::LogStore::new(&crate::config::LogsConfig {
+            dir: Some(dir.clone()),
+            retention_days: 7,
+        })
+        .unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let logger = SessionLogger::with_error_handler(store.open_run(7, 12).unwrap(), {
+            let seen = seen.clone();
+            move |error| seen.lock().unwrap().push(error)
+        });
+        logger.log_retryable_error("stalled after 30s idle — sending session/cancel");
+        assert!(seen.lock().unwrap().is_empty());
+        let (entries, _) = store.read(7, 12, None, None, None).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.text.as_deref() == Some("stalled after 30s idle — sending session/cancel"))
         );
         std::fs::remove_dir_all(dir).ok();
     }

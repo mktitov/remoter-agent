@@ -151,9 +151,9 @@ impl DoctorHandle {
                     .state
                     .as_ref()
                     .map(|state| state.lock().expect("Doctor state poisoned"));
-                let conflicting = state
-                    .as_ref()
-                    .is_some_and(|state| state.active_write.is_some() || state.write_claim_pending);
+                let conflicting = state.as_ref().is_some_and(|state| {
+                    state.active_write.is_some() || state.write_claim_pending || !state.unknown_containers.is_empty()
+                });
                 if !conflicting {
                     active_runs.insert(task_id);
                     drop(state);
@@ -254,5 +254,33 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
         assert!(handle.acquire_run(999, cancel).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn supervise_and_review_share_the_same_run_exclusion() {
+        let (wake, _) = mpsc::channel(1);
+        let handle = DoctorHandle {
+            enabled: true,
+            state: Some(Arc::new(Mutex::new(DoctorState::default()))),
+            wake,
+            cancel: CancellationToken::new(),
+            join: Arc::new(Mutex::new(None)),
+            active_runs: Arc::new(Mutex::new(HashSet::new())),
+            queue_config: crate::doctor_config::DoctorConfig::default(),
+            state_path: std::path::PathBuf::new(),
+        };
+        let _supervise = handle.acquire_run(280, CancellationToken::new()).await.unwrap();
+        let _review = handle.acquire_run(281, CancellationToken::new()).await.unwrap();
+        assert_eq!(handle.active_runs.lock().unwrap().len(), 2);
+        handle.state.as_ref().unwrap().lock().unwrap().active_write = Some(ActiveWrite {
+            attempt_id: 1,
+            action_id: 2,
+            fingerprint: "finding".to_string(),
+            source_task_id: Some(280),
+            started_at: Utc::now(),
+        });
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(handle.acquire_run(282, cancel).await.is_none());
     }
 }

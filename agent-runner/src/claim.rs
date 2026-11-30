@@ -702,7 +702,13 @@ impl Daemon {
             log_store: self.log_store.clone(),
             human_notified: self.supervisor.give_up_registry(),
         };
-        let join = tokio::spawn(supervise_execute(rc));
+        let doctor = self.doctor.clone();
+        let join = tokio::spawn(async move {
+            let Some(_doctor_run_guard) = doctor.acquire_run(parent_id, rc.cancel.clone()).await else {
+                return;
+            };
+            supervise_execute(rc).await;
+        });
         // The backoff stamp is applied only now that the run actually
         // launched — a deferred trigger (capacity, ports, project fetch)
         // must not eat the 300s window (review #110).
@@ -766,7 +772,13 @@ impl Daemon {
             cancel: cancel.clone(),
             log_store: self.log_store.clone(),
         };
-        let join = tokio::spawn(review_execute(rc));
+        let doctor = self.doctor.clone();
+        let join = tokio::spawn(async move {
+            let Some(_doctor_run_guard) = doctor.acquire_run(task_id, rc.cancel.clone()).await else {
+                return;
+            };
+            review_execute(rc).await;
+        });
         // The backoff stamp is applied only now that the run actually launched
         // — a deferred trigger (capacity, ports, project fetch) must not eat
         // the window (same rule as the supervise trigger, review #110).

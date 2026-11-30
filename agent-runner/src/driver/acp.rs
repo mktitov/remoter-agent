@@ -550,7 +550,7 @@ async fn stall_watchdog(
         limit_secs = stall_idle.as_secs(),
         "ACP turn stalled; sending session/cancel"
     );
-    logger.log_error(format!(
+    logger.log_retryable_error(format!(
         "stalled after {idle}s idle (limit {}s) — sending session/cancel",
         stall_idle.as_secs()
     ));

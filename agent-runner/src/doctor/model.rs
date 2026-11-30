@@ -157,8 +157,12 @@ fn validate_action(mut action: serde_json::Value) -> anyhow::Result<serde_json::
             }
         }
         "createTask" => {
-            if !object.get("description").is_some_and(|value| value.is_string()) {
-                anyhow::bail!("createTask requires a string description");
+            if object
+                .get("objective")
+                .and_then(|value| value.as_str())
+                .is_none_or(|value| value.trim().is_empty())
+            {
+                anyhow::bail!("createTask requires a non-empty string objective");
             }
         }
         "humanAction" => {
@@ -206,7 +210,7 @@ pub fn analysis_prompt(problem: &QueuedProblem, remediation: bool) -> String {
         "Perform a deep read-only diagnosis. Do not modify files or execute mutating commands. The remoter-agent source is always read-only."
     };
     format!(
-        "You are Agent Doctor's deep analysis model in a persistent per-finding ACP session. {phase}\nReturn exactly one JSON object with outcome notImportant, needsAction, or resolved. resolved requires non-empty verificationEvidence containing concrete checks. needsAction may include typed actions createTask, daemonOperation, humanAction. daemonOperation fields: key, kind, title, objective, proposedCommands (informational strings only), expectedOutcome, verificationPlan, risk, writablePaths, timeoutSecs. Never emit commandId or a command allowlist. createTask fields: key, kind, title, description; sourceTaskId and featureId are filled from finding context when omitted. It creates an ordinary bug related to the source ticket. notImportant requires resolution explaining why. Use only sanitized evidence and read-only inspection.\n\nSource: {}\nTitle: {}\nOccurrences: {}\nRemediation round: {}\nSource task: {:?}\nSource run: {:?}\nEvidence:\n{}\nExcerpt:\n{}",
+        "You are Agent Doctor's deep analysis model in a persistent per-finding ACP session. {phase}\nReturn exactly one JSON object with outcome notImportant, needsAction, or resolved. resolved requires non-empty verificationEvidence containing concrete checks. needsAction may include typed actions createTask, daemonOperation, humanAction. daemonOperation fields: key, kind, title, objective, proposedCommands (informational strings only), expectedOutcome, verificationPlan, risk, writablePaths, timeoutSecs. Never emit commandId or a command allowlist. createTask fields: key, kind, title, objective; sourceTaskId and featureId are filled from finding context when omitted. It creates an ordinary bug related to the source ticket. notImportant requires resolution explaining why. Use only sanitized evidence and read-only inspection.\n\nSource: {}\nTitle: {}\nOccurrences: {}\nRemediation round: {}\nSource task: {:?}\nSource run: {:?}\nEvidence:\n{}\nExcerpt:\n{}",
         problem.source.as_str(),
         sanitize(&problem.title),
         problem.occurrences,
@@ -550,19 +554,19 @@ mod tests {
         assert!(parse_analysis("{\"outcome\":\"needsAction\",\"actions\":[]}").is_err());
         let missing_title = serde_json::json!({
             "outcome": "needsAction",
-            "actions": [{"key": "bug", "kind": "createTask", "description": "details"}]
+            "actions": [{"key": "bug", "kind": "createTask", "objective": "details"}]
         });
         assert!(parse_analysis(&missing_title.to_string()).is_err());
         let valid = serde_json::json!({
             "outcome": "needsAction",
-            "actions": [{"key": "bug", "kind": "createTask", "title": "Bug", "description": "details"}]
+            "actions": [{"key": "bug", "kind": "createTask", "title": "Bug", "objective": "details"}]
         });
         assert_eq!(parse_analysis(&valid.to_string()).unwrap().actions.len(), 1);
         let duplicate = serde_json::json!({
             "outcome": "needsAction",
             "actions": [
-                {"key": "bug", "kind": "createTask", "title": "Bug", "description": "one"},
-                {"key": "bug", "kind": "createTask", "title": "Bug 2", "description": "two"}
+                {"key": "bug", "kind": "createTask", "title": "Bug", "objective": "one"},
+                {"key": "bug", "kind": "createTask", "title": "Bug 2", "objective": "two"}
             ]
         });
         assert!(parse_analysis(&duplicate.to_string()).is_err());
@@ -570,7 +574,7 @@ mod tests {
 
     #[test]
     fn invalid_severity_dismissal_and_scalar_evidence_are_protocol_errors() {
-        assert!(parse_analysis("{\"outcome\":\"needsAction\",\"severity\":\"high\",\"actions\":[{\"key\":\"bug\",\"kind\":\"createTask\",\"title\":\"Bug\",\"description\":\"details\"}]}").is_err());
+        assert!(parse_analysis("{\"outcome\":\"needsAction\",\"severity\":\"high\",\"actions\":[{\"key\":\"bug\",\"kind\":\"createTask\",\"title\":\"Bug\",\"objective\":\"details\"}]}").is_err());
         assert!(parse_analysis("{\"outcome\":\"notImportant\"}").is_err());
         assert!(parse_analysis("{\"outcome\":\"resolved\",\"verificationEvidence\":false}").is_err());
         assert!(parse_analysis("{\"outcome\":\"resolved\",\"verificationEvidence\":0}").is_err());

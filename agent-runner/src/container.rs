@@ -542,11 +542,13 @@ impl DoctorContainer {
         &self.name
     }
 
-    pub async fn teardown(mut self) {
+    pub async fn teardown(mut self) -> Result<(), DriverError> {
         if !self.name.is_empty() {
-            docker_fire_and_forget(&self.docker, &["rm", "-f", &self.name]).await;
+            let result = docker(&self.docker, &["rm".to_string(), "-f".to_string(), self.name.clone()]).await;
             self.name.clear();
+            result?;
         }
+        Ok(())
     }
 }
 
@@ -560,7 +562,29 @@ impl Drop for DoctorContainer {
     }
 }
 
+pub async fn remove_doctor(binary: &str, attempt_id: i32) -> bool {
+    let name = format!("remoter-doctor-attempt-{attempt_id}");
+    docker(binary, &["rm".to_string(), "-f".to_string(), name])
+        .await
+        .is_ok()
+}
+
 pub async fn start_doctor(spec: DoctorContainerSpec<'_>) -> Result<DoctorContainer, DriverError> {
+    for path in spec.writable_paths {
+        let canonical = path.canonicalize().map_err(|error| {
+            DriverError::Permanent(format!(
+                "cannot canonicalize Doctor writable mount {}: {error}",
+                path.display()
+            ))
+        })?;
+        if canonical != *path {
+            return Err(DriverError::Permanent(format!(
+                "Doctor writable mount {} changed target to {} after approval",
+                path.display(),
+                canonical.display()
+            )));
+        }
+    }
     let name = format!("remoter-doctor-attempt-{}", spec.attempt_id);
     let mut args = vec![
         "run".to_string(),
@@ -821,7 +845,7 @@ mod tests {
         })
         .await
         .unwrap();
-        container.teardown().await;
+        container.teardown().await.unwrap();
         let log = std::fs::read_to_string(dir.join("docker.log")).unwrap();
         assert!(log.contains(&format!("{}:/work:ro", source.display())), "{log}");
         assert!(
@@ -837,6 +861,65 @@ mod tests {
         assert!(!log.contains("REMOTER_AGENT_TOKEN"), "{log}");
         assert!(!log.contains("SSH_AUTH_SOCK"), "{log}");
         assert!(log.contains("rm -f remoter-doctor-attempt-17"), "{log}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn doctor_teardown_reports_failed_removal() {
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-failed-rm-{}", std::process::id()));
+        let source = dir.join("source");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let docker = dir.join("docker.sh");
+        crate::testutil::write_executable_script(
+            &docker,
+            "#!/bin/sh\ncase \"$1\" in run) exit 0 ;; rm) exit 1 ;; *) exit 1 ;; esac\n",
+        );
+        let container = start_doctor(DoctorContainerSpec {
+            docker: docker.to_str().unwrap(),
+            attempt_id: 18,
+            image: "doctor:test",
+            source_dir: &source,
+            agent_home: &home,
+            writable_paths: &[],
+            read_only_paths: &[],
+        })
+        .await
+        .unwrap();
+        assert!(container.teardown().await.is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn doctor_start_rechecks_writable_mount_target() {
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-mount-swap-{}", std::process::id()));
+        let source = dir.join("source");
+        let home = dir.join("home");
+        let approved = dir.join("approved");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir(&approved).unwrap();
+        let approved = approved.canonicalize().unwrap();
+        std::fs::remove_dir(&approved).unwrap();
+        std::os::unix::fs::symlink("/etc", &approved).unwrap();
+        let docker = dir.join("docker.sh");
+        crate::testutil::write_executable_script(&docker, "#!/bin/sh\nexit 1\n");
+        let error = match start_doctor(DoctorContainerSpec {
+            docker: docker.to_str().unwrap(),
+            attempt_id: 19,
+            image: "doctor:test",
+            source_dir: &source,
+            agent_home: &home,
+            writable_paths: std::slice::from_ref(&approved),
+            read_only_paths: &[],
+        })
+        .await
+        {
+            Ok(_) => panic!("swapped writable mount was accepted"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("changed target"), "{error}");
         std::fs::remove_dir_all(dir).ok();
     }
 }

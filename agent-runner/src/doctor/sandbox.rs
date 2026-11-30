@@ -11,10 +11,14 @@ pub struct DoctorRuntime {
 }
 
 impl DoctorRuntime {
-    pub async fn teardown(self) {
+    pub async fn teardown(self) -> anyhow::Result<()> {
         if let Some(container) = self.container {
-            container.teardown().await;
+            container
+                .teardown()
+                .await
+                .map_err(|error| anyhow::anyhow!(error.to_string()))?;
         }
+        Ok(())
     }
 }
 
@@ -78,6 +82,29 @@ impl WriteScope {
     }
 }
 
+fn revalidate_writable_paths(config: &Config, paths: &[PathBuf]) -> anyhow::Result<()> {
+    let source = config.doctor.source_dir.canonicalize()?;
+    let roots = config
+        .doctor
+        .allowed_write_roots
+        .iter()
+        .map(|root| root.canonicalize())
+        .collect::<Result<Vec<_>, _>>()?;
+    for path in paths {
+        let canonical = path.canonicalize()?;
+        if !roots.iter().any(|root| canonical.starts_with(root)) {
+            anyhow::bail!(
+                "approved Doctor path {} escaped allowed_write_roots",
+                canonical.display()
+            );
+        }
+        if canonical.starts_with(&source) || source.starts_with(&canonical) {
+            anyhow::bail!("approved Doctor path {} overlaps read-only source", canonical.display());
+        }
+    }
+    Ok(())
+}
+
 fn canonical_target(path: &Path) -> anyhow::Result<PathBuf> {
     if path.exists() {
         return Ok(path.canonicalize()?);
@@ -98,6 +125,8 @@ pub async fn start(
     read_only: bool,
     scope: Option<&WriteScope>,
 ) -> anyhow::Result<DoctorRuntime> {
+    let writable_paths = scope.map(|scope| scope.writable_paths.clone()).unwrap_or_default();
+    revalidate_writable_paths(config, &writable_paths)?;
     let agent_home = config.execution.agent_home(&config.workspace_root);
     let source = config.doctor.source_dir.canonicalize().map_err(|error| {
         anyhow::anyhow!(
@@ -118,7 +147,6 @@ pub async fn start(
         crate::driver::kimi_config::provision(&config.driver.kimi_config, &agent_home, attempt_id)
             .map_err(anyhow::Error::msg)?;
     }
-    let writable_paths = scope.map(|scope| scope.writable_paths.clone()).unwrap_or_default();
     match config.execution.mode {
         ExecutionMode::Host | ExecutionMode::Bwrap => {
             if config.execution.mode == ExecutionMode::Host && !read_only {
@@ -258,11 +286,12 @@ mod tests {
             let source = dir.join("source");
             std::fs::create_dir_all(&source).unwrap();
             let toml = format!(
-                "api_url = \"http://localhost\"\nworkspace_root = \"{}\"\n\n[execution]\nmode = \"{}\"\nagent_home = \"{}\"\n\n[doctor]\nsource_dir = \"{}\"\ncontainer_image = \"doctor:test\"\n\n[driver]\nkind = \"stub\"",
+                "api_url = \"http://localhost\"\nworkspace_root = \"{}\"\n\n[execution]\nmode = \"{}\"\nagent_home = \"{}\"\n\n[doctor]\nsource_dir = \"{}\"\nallowed_write_roots = [\"{}\"]\ncontainer_image = \"doctor:test\"\n\n[driver]\nkind = \"stub\"",
                 dir.display(),
                 mode,
                 source.display(),
-                source.display()
+                source.display(),
+                dir.display()
             );
             let config = Config::from_toml_str(&toml, Some("token".to_string())).unwrap();
             let error = match start(&config, 1, true, None).await {
@@ -282,12 +311,37 @@ mod tests {
         let config = config(&dir, "host", &source);
         let runtime = start(&config, 1, true, None).await.unwrap();
         assert!(matches!(runtime.exec, ExecEnv::Bwrap(_)));
-        runtime.teardown().await;
+        runtime.teardown().await.unwrap();
         let error = match start(&config, 2, false, None).await {
             Ok(_) => panic!("host write was accepted"),
             Err(error) => error.to_string(),
         };
         assert!(error.contains("host write is forbidden"), "{error}");
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn approved_path_symlink_swap_is_rejected_before_mount() {
+        for mode in ["bwrap", "container"] {
+            let dir = std::env::temp_dir().join(format!("remoter-doctor-symlink-swap-{mode}-{}", std::process::id()));
+            let source = dir.join("source");
+            let scratch = dir.join("scratch");
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::create_dir_all(&scratch).unwrap();
+            let config = config(&dir, mode, &source);
+            let action = DiagnosticAction {
+                writable_paths: vec![scratch.to_string_lossy().into_owned()],
+                ..Default::default()
+            };
+            let scope = WriteScope::validate(&config, &action).unwrap();
+            std::fs::remove_dir(&scratch).unwrap();
+            std::os::unix::fs::symlink("/etc", &scratch).unwrap();
+            let error = match start(&config, 1, false, Some(&scope)).await {
+                Ok(_) => panic!("{mode}: swapped symlink was accepted"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("escaped allowed_write_roots"), "{mode}: {error}");
+            std::fs::remove_dir_all(dir).ok();
+        }
     }
 }

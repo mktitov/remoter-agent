@@ -47,6 +47,7 @@ pub(crate) async fn run(
         active_runs,
         path,
         cancel,
+        backend_pending_writes: Mutex::new(None),
     };
     if worker.config.execution.mode == crate::config::ExecutionMode::Container {
         crate::container::sweep_doctor(&worker.config.execution.docker_binary).await;
@@ -87,6 +88,7 @@ struct Worker {
     active_runs: Arc<Mutex<HashSet<i32>>>,
     path: PathBuf,
     cancel: CancellationToken,
+    backend_pending_writes: Mutex<Option<usize>>,
 }
 
 #[derive(Debug)]
@@ -145,6 +147,10 @@ impl Worker {
                 return;
             }
         };
+        *self
+            .backend_pending_writes
+            .lock()
+            .expect("Doctor pending writes poisoned") = controls.pending_writes;
         let mut state = self.state.lock().expect("Doctor state poisoned");
         state.apply_reset_generations(controls.analysis_reset_generation, controls.write_reset_generation);
         if let Err(error) = self.persist(&state) {
@@ -472,6 +478,13 @@ impl Worker {
         let _ = self.persist(&state);
     }
 
+    fn complete_write(&self, problem: QueuedProblem) -> anyhow::Result<()> {
+        let mut state = self.state.lock().expect("Doctor state poisoned");
+        state.complete_problem(&problem);
+        state.requeue(problem);
+        self.persist(&state)
+    }
+
     fn requeue(&self, problem: QueuedProblem) {
         let mut state = self.state.lock().expect("Doctor state poisoned");
         state.requeue(problem);
@@ -512,33 +525,50 @@ impl Worker {
             self.heartbeat().await;
             return;
         }
-        self.set_claim_pending(true);
+        let marker_result = {
+            let active_runs = self.active_runs.lock().expect("Doctor active runs poisoned");
+            if active_runs.is_empty() {
+                Some(self.set_claim_pending(true))
+            } else {
+                None
+            }
+        };
+        let Some(marker_result) = marker_result else {
+            self.blocked_finding("conflicting_run").await;
+            self.heartbeat().await;
+            return;
+        };
+        if let Err(error) = marker_result {
+            tracing::warn!(target: "remoter_agent::doctor", %error, "refusing to claim Doctor action without a persisted marker");
+            self.blocked_finding("state_error").await;
+            return;
+        }
         let claimed = match self.client.claim_diagnostic_action().await {
             Ok(claimed) => claimed,
             Err(error) => {
                 tracing::warn!(target: "remoter_agent::doctor", %error, "could not claim Doctor action");
-                self.set_claim_pending(false);
+                self.clear_claim_pending();
                 return;
             }
         };
         if let Some(reason) = claimed.blocked_reason.as_deref() {
             self.blocked_finding(reason).await;
             self.heartbeat().await;
-            self.set_claim_pending(false);
+            self.clear_claim_pending();
             return;
         }
         let (Some(action), Some(attempt)) = (claimed.action, claimed.attempt) else {
-            self.set_claim_pending(false);
+            self.clear_claim_pending();
             return;
         };
         let Some(claim_token) = claimed.claim_token else {
             tracing::warn!(target: "remoter_agent::doctor", "claim-next returned an action without claimToken");
-            self.set_claim_pending(false);
+            self.fail_claim_persistence();
             return;
         };
         if claim_token.is_empty() {
             tracing::warn!(target: "remoter_agent::doctor", "claim-next returned an empty claimToken");
-            self.set_claim_pending(false);
+            self.fail_claim_persistence();
             return;
         }
         let Some(finding_id) = action.finding_id else {
@@ -555,7 +585,7 @@ impl Worker {
             self.finish_claimed(
                 attempt.id,
                 &claim_token,
-                "cancelled",
+                "failed",
                 "claimed finding has no locally persisted fingerprint".to_string(),
             )
             .await;
@@ -565,7 +595,7 @@ impl Worker {
             Ok(finding) => finding,
             Err(error) => {
                 tracing::warn!(target: "remoter_agent::doctor", finding_id, %fingerprint, %error, "could not load claimed Doctor finding");
-                self.finish_claimed(attempt.id, &claim_token, "cancelled", error.to_string())
+                self.finish_claimed(attempt.id, &claim_token, "failed", error.to_string())
                     .await;
                 return;
             }
@@ -573,7 +603,7 @@ impl Worker {
         match action.kind.as_str() {
             "daemonOperation" => self.remediate(action, attempt, claim_token, finding).await,
             "createTask" => {
-                self.set_claim_pending(false);
+                self.clear_claim_pending();
                 self.create_task(action, attempt, claim_token, finding).await;
             }
             _ => {
@@ -614,7 +644,7 @@ impl Worker {
             Some("write_circuit_open")
         } else if state.analysis_circuit != AnalysisCircuit::Closed {
             Some("analysis_circuit_open")
-        } else if state.active_write.is_some() {
+        } else if state.active_write.is_some() || !state.unknown_containers.is_empty() {
             Some("conflicting_run")
         } else if state
             .flood_cooldown_until
@@ -639,7 +669,7 @@ impl Worker {
     ) {
         let attempt_id = attempt.id;
         if let Some(reason) = self.write_blocked_reason() {
-            self.finish_claimed(attempt_id, &claim_token, "cancelled", reason.to_string())
+            self.finish_claimed(attempt_id, &claim_token, "failed", reason.to_string())
                 .await;
             self.blocked_finding(reason).await;
             return;
@@ -656,7 +686,7 @@ impl Worker {
             return;
         }
         if !self.active_runs.lock().expect("Doctor active runs poisoned").is_empty() {
-            self.finish_claimed(attempt_id, &claim_token, "cancelled", "conflicting_run".to_string())
+            self.finish_claimed(attempt_id, &claim_token, "failed", "conflicting_run".to_string())
                 .await;
             self.blocked_finding("conflicting_run").await;
             return;
@@ -715,7 +745,7 @@ impl Worker {
             return;
         }
         if let BeginWrite::Blocked(reason) = begin {
-            self.finish_claimed(attempt_id, &claim_token, "cancelled", reason.clone())
+            self.finish_claimed(attempt_id, &claim_token, "failed", reason.clone())
                 .await;
             self.blocked_finding(&reason).await;
             return;
@@ -793,13 +823,21 @@ impl Worker {
                     self.blocked_finding("write_circuit_open").await;
                     return;
                 }
+                self.clear_claim_pending();
                 self.end_write(WriteEnd::Succeeded);
-                self.complete(problem.clone());
+                if let Err(error) = self.complete_write(problem.clone()) {
+                    tracing::warn!(target: "remoter_agent::doctor", attempt_id, %error, "could not persist read-only verification after Doctor write");
+                    self.end_write(WriteEnd::Unknown);
+                    self.blocked_finding("write_circuit_open").await;
+                    return;
+                }
                 self.verify_remediation(problem).await;
             }
             Err(failure) => {
                 problem.session_id = failure.session_id.clone().or(problem.session_id);
-                let mut unknown = true;
+                let mut unknown = matches!(failure.class, FailureClass::Timeout | FailureClass::ProcessLost)
+                    || self.cancel.is_cancelled()
+                    || failure.message.contains("no output");
                 let (transcript, truncated) = self.transcript(problem.log_id);
                 let finished = self
                     .client
@@ -821,9 +859,12 @@ impl Worker {
                         },
                     )
                     .await;
-                if let Err(error) = finished {
-                    unknown = true;
-                    tracing::warn!(target: "remoter_agent::doctor", attempt_id, %error, "Doctor write failure was not acknowledged; result is unknown");
+                match finished {
+                    Ok(()) => self.clear_claim_pending(),
+                    Err(error) => {
+                        unknown = true;
+                        tracing::warn!(target: "remoter_agent::doctor", attempt_id, %error, "Doctor write failure was not acknowledged; result is unknown");
+                    }
                 }
                 self.end_write(if unknown { WriteEnd::Unknown } else { WriteEnd::Abnormal });
                 self.model_failure(&problem, TokenBucket::Remediation, failure).await;
@@ -838,6 +879,7 @@ impl Worker {
     async fn verify_remediation(&mut self, mut problem: QueuedProblem) {
         let allowed = {
             let mut state = self.state.lock().expect("Doctor state poisoned");
+            state.take_queued(&problem.fingerprint);
             let allowed = state.begin_call(TokenBucket::Analysis, &self.config.doctor, Utc::now());
             if matches!(allowed, BeginCall::Allowed { .. }) {
                 state.arm_call(
@@ -848,9 +890,7 @@ impl Worker {
             }
             if let Err(error) = self.persist(&state) {
                 tracing::warn!(target: "remoter_agent::doctor", %error, "could not persist verification launch");
-                if matches!(allowed, BeginCall::Allowed { .. }) {
-                    state.requeue(problem.clone());
-                }
+                state.requeue(problem.clone());
                 return;
             }
             allowed
@@ -895,24 +935,68 @@ impl Worker {
         let _ = self.persist(&state);
     }
 
-    fn set_claim_pending(&self, pending: bool) {
+    fn set_claim_pending(&self, pending: bool) -> anyhow::Result<()> {
         let mut state = self.state.lock().expect("Doctor state poisoned");
         state.write_claim_pending = pending;
+        self.persist(&state)
+    }
+
+    fn clear_claim_pending(&self) {
+        if let Err(error) = self.set_claim_pending(false) {
+            tracing::warn!(target: "remoter_agent::doctor", %error, "could not clear Doctor claim marker");
+            self.fail_claim_persistence();
+        }
+    }
+
+    fn fail_claim_persistence(&self) {
+        let mut state = self.state.lock().expect("Doctor state poisoned");
+        state.write_circuit = WriteCircuit::Open;
         let _ = self.persist(&state);
     }
 
-    async fn finish_claimed(&self, attempt_id: i32, claim_token: &str, status: &str, reason: String) {
-        self.finish_attempt(
-            attempt_id,
-            claim_token,
-            DiagnosticAttemptFinish {
-                status: status.to_string(),
-                result_error: Some(reason),
-                ..Default::default()
-            },
+    async fn cleanup_unknown_container(&self, attempt_id: i32) -> bool {
+        if self.config.execution.mode != crate::config::ExecutionMode::Container {
+            return true;
+        }
+        {
+            let mut state = self.state.lock().expect("Doctor state poisoned");
+            state.unknown_containers.insert(attempt_id);
+            let _ = self.persist(&state);
+        }
+        let removed = tokio::time::timeout(
+            Duration::from_secs(1),
+            crate::container::remove_doctor(&self.config.execution.docker_binary, attempt_id),
         )
-        .await;
-        self.set_claim_pending(false);
+        .await
+        .unwrap_or(false);
+        if removed {
+            let mut state = self.state.lock().expect("Doctor state poisoned");
+            state.unknown_containers.remove(&attempt_id);
+            let _ = self.persist(&state);
+        }
+        removed
+    }
+
+    async fn finish_claimed(&self, attempt_id: i32, claim_token: &str, status: &str, reason: String) {
+        let result = self
+            .client
+            .diagnostic_attempt_finish(
+                attempt_id,
+                &DiagnosticAttemptFinish {
+                    claim_token: claim_token.to_string(),
+                    status: status.to_string(),
+                    result_error: Some(reason),
+                    ..Default::default()
+                },
+            )
+            .await;
+        match result {
+            Ok(()) => self.clear_claim_pending(),
+            Err(error) => {
+                tracing::warn!(target: "remoter_agent::doctor", attempt_id, %error, "could not finish claimed Doctor attempt");
+                self.fail_claim_persistence();
+            }
+        }
     }
 
     fn problem_from_finding(&self, finding: &DiagnosticFinding) -> QueuedProblem {
@@ -1002,9 +1086,14 @@ impl Worker {
             Ok(Ok(runtime)) => runtime,
             Ok(Err(error)) => {
                 self.charge(bucket, None, None);
+                let cleanup_failed = write.is_some() && !self.cleanup_unknown_container(attempt_id).await;
                 return Err(CallFailure {
                     message: error.to_string(),
-                    class: FailureClass::Infrastructure,
+                    class: if cleanup_failed {
+                        FailureClass::ProcessLost
+                    } else {
+                        FailureClass::Infrastructure
+                    },
                     session_id: resume_session.clone(),
                     input_tokens: None,
                     output_tokens: None,
@@ -1012,6 +1101,9 @@ impl Worker {
             }
             Err(_) => {
                 self.charge(bucket, None, None);
+                if write.is_some() {
+                    self.cleanup_unknown_container(attempt_id).await;
+                }
                 return Err(CallFailure {
                     message: format!("Doctor sandbox startup timed out after {}s", timeout.as_secs()),
                     class: FailureClass::Timeout,
@@ -1097,19 +1189,29 @@ impl Worker {
         drop(run);
         let teardown = runtime.teardown();
         tokio::pin!(teardown);
-        if tokio::time::timeout(timeout, async {
+        let teardown_result = tokio::time::timeout(timeout, async {
             tokio::select! {
-                _ = teardown => {}
-                _ = self.cancel.cancelled() => {}
+                result = teardown => result,
+                _ = self.cancel.cancelled() => Err(anyhow::anyhow!("Doctor sandbox teardown cancelled")),
             }
         })
-        .await
-        .is_err()
-        {
+        .await;
+        let teardown_failure = match teardown_result {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some((error.to_string(), FailureClass::ProcessLost)),
+            Err(_) => Some((
+                format!("Doctor sandbox teardown timed out after {}s", timeout.as_secs()),
+                FailureClass::Timeout,
+            )),
+        };
+        if let Some((message, class)) = teardown_failure {
             self.charge(bucket, None, None);
+            if write.is_some() {
+                self.cleanup_unknown_container(attempt_id).await;
+            }
             return Err(CallFailure {
-                message: format!("Doctor sandbox teardown timed out after {}s", timeout.as_secs()),
-                class: FailureClass::Timeout,
+                message,
+                class,
                 session_id: None,
                 input_tokens: None,
                 output_tokens: None,
@@ -1194,7 +1296,11 @@ impl Worker {
                 write_rounds_used,
                 write_round_limit,
                 pending_analysis: state.report_queue.len() + state.log_queue.len(),
-                pending_writes: usize::from(state.active_write.is_some() || state.write_claim_pending),
+                pending_writes: self
+                    .backend_pending_writes
+                    .lock()
+                    .expect("Doctor pending writes poisoned")
+                    .unwrap_or(usize::from(state.active_write.is_some() || state.write_claim_pending)),
                 analysis_circuit: match state.analysis_circuit {
                     AnalysisCircuit::Closed => "closed",
                     AnalysisCircuit::Open => "open",
@@ -1270,7 +1376,7 @@ fn blocked_reason(state: &DoctorState, config: &Config, now: DateTime<Utc>) -> O
     if state.analysis_circuit != AnalysisCircuit::Closed {
         return Some("analysis_circuit_open".to_string());
     }
-    if state.active_write.is_some() || state.write_claim_pending {
+    if state.active_write.is_some() || state.write_claim_pending || !state.unknown_containers.is_empty() {
         return Some("conflicting_run".to_string());
     }
     if state.flood_cooldown_until.is_some_and(|until| until > now.timestamp()) {
@@ -1332,6 +1438,21 @@ mod tests {
                 output_tokens: Some(0),
                 model: None,
                 thinking: None,
+            })
+        }
+    }
+
+    #[derive(Clone)]
+    struct KnownFailureDriver;
+
+    #[async_trait::async_trait]
+    impl AgentDriver for KnownFailureDriver {
+        async fn run(&self, _spec: RunSpec) -> Result<RunOutcome, RunFailure> {
+            Err(RunFailure {
+                source: DriverError::Permanent("approved command exited 1".to_string()),
+                session_id: Some("session-1".to_string()),
+                input_tokens: Some(1),
+                output_tokens: Some(1),
             })
         }
     }
@@ -1415,6 +1536,7 @@ mod tests {
             active_runs: active_runs.clone(),
             path: dir.join("doctor-state.json"),
             cancel: CancellationToken::new(),
+            backend_pending_writes: Mutex::new(None),
         };
         (worker, state, active_runs)
     }
@@ -1446,6 +1568,7 @@ mod tests {
             active_runs: Arc::new(Mutex::new(HashSet::new())),
             path: dir.join("doctor-state.json"),
             cancel: CancellationToken::new(),
+            backend_pending_writes: Mutex::new(None),
         };
         (worker, state, scratch)
     }
@@ -1490,6 +1613,7 @@ mod tests {
             active_runs: Arc::new(Mutex::new(HashSet::new())),
             path: dir.join("doctor-state.json"),
             cancel: CancellationToken::new(),
+            backend_pending_writes: Mutex::new(None),
         };
         let mut problem = QueuedProblem::new(
             ProblemSource::Report,
@@ -1612,7 +1736,10 @@ mod tests {
         let state = state.lock().unwrap();
         assert_eq!(state.write_circuit, WriteCircuit::Closed);
         assert!(state.active_write.is_none());
+        assert!(!state.write_claim_pending);
         assert!(state.active_call.is_none());
+        assert!(state.report_queue.is_empty());
+        assert!(state.log_queue.is_empty());
         assert_eq!(state.write_rounds_used, 1);
         assert_eq!(state.remediation_tokens_used, 3);
         assert_eq!(state.analysis_tokens_used, 3);
@@ -1801,6 +1928,7 @@ mod tests {
             .await;
         assert_eq!(driver.0.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(state.lock().unwrap().write_circuit, WriteCircuit::Open);
+        assert!(state.lock().unwrap().unknown_containers.contains(&51));
         drop(worker);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -1880,6 +2008,7 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(driver.0.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(state.lock().unwrap().write_circuit, WriteCircuit::Open);
+        assert!(state.lock().unwrap().unknown_containers.contains(&51));
         drop(worker);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -1948,6 +2077,7 @@ mod tests {
             active_runs: Arc::new(Mutex::new(HashSet::new())),
             path: dir.join("doctor-state.json"),
             cancel: CancellationToken::new(),
+            backend_pending_writes: Mutex::new(None),
         };
         let action = DiagnosticAction {
             id: 31,
@@ -2111,7 +2241,7 @@ mod tests {
         assert!(!state.lock().unwrap().write_claim_pending);
         let requests = server.received_requests().await.unwrap();
         let finish: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-        assert_eq!(finish["status"], "cancelled");
+        assert_eq!(finish["status"], "failed");
         drop(worker);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -2420,6 +2550,194 @@ mod tests {
             .recent
             .insert(problem.fingerprint.clone(), problem);
         assert_eq!(worker.finding_fingerprint(41).as_deref(), Some("real-fingerprint"));
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn failed_finish_keeps_claim_marker_and_opens_write_circuit() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/agent/diagnostic-attempts/51/finish"))
+            .respond_with(ResponseTemplate::new(409))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-failed-finish-{}", std::process::id()));
+        let (worker, state, _) = blocked_worker(&dir, &server.uri(), true);
+        state.lock().unwrap().write_claim_pending = true;
+        worker
+            .finish_claimed(51, "lease-token", "failed", "conflicting_run".to_string())
+            .await;
+        let state = state.lock().unwrap();
+        assert!(state.write_claim_pending);
+        assert_eq!(state.write_circuit, WriteCircuit::Open);
+        drop(state);
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn unpersisted_claim_marker_prevents_backend_claim() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fingerprint": "blocked"
+            })))
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-claim-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut worker, state, _) = blocked_worker(&dir, &server.uri(), true);
+        worker.path = dir.join("state-is-a-directory");
+        std::fs::create_dir(&worker.path).unwrap();
+        worker.process_next_write().await;
+        assert!(state.lock().unwrap().write_claim_pending);
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.url.path() != "/api/v1/agent/diagnostic-actions/claim-next")
+        );
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn completed_write_persists_verification_for_restart() {
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-verification-restart-{}", std::process::id()));
+        let (worker, state, _) = blocked_worker(&dir, "http://localhost", true);
+        let mut problem = QueuedProblem::new(
+            ProblemSource::Report,
+            "title".to_string(),
+            "excerpt".to_string(),
+            Some(280),
+            Some(1700),
+            Utc::now(),
+            -1,
+        );
+        problem.pending_verification = true;
+        problem.placeholder_created = true;
+        worker.complete_write(problem.clone()).unwrap();
+        drop(state);
+        drop(worker);
+        let restored = DoctorState::load(&dir.join("doctor-state.json"), Utc::now()).unwrap();
+        assert!(restored.active_call.is_none());
+        assert_eq!(restored.report_queue.len(), 1);
+        assert!(restored.report_queue[0].pending_verification);
+        assert_eq!(restored.report_queue[0].source_task_id, Some(280));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn heartbeat_preserves_backend_pending_write_count_during_circuit_open() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/v1/agent/doctor-controls"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "analysisResetGeneration": 0,
+                "writeResetGeneration": 0,
+                "pendingWrites": 3
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fingerprint": "blocked"
+            })))
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-pending-writes-{}", std::process::id()));
+        let (worker, state, _) = blocked_worker(&dir, &server.uri(), true);
+        state.lock().unwrap().write_circuit = WriteCircuit::Open;
+        worker.apply_controls().await;
+        worker.heartbeat().await;
+        let requests = server.received_requests().await.unwrap();
+        let status = requests
+            .iter()
+            .find(|request| request.url.path() == "/api/v1/agent/doctor-status")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&status.body).unwrap();
+        assert_eq!(body["pendingWrites"], 3);
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn known_write_failures_open_circuit_only_after_two_abnormal_rounds() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        async fn fail_round(worker: &mut Worker, scratch: &Path, round: u32) {
+            let action = DiagnosticAction {
+                id: 31,
+                finding_id: Some(41),
+                kind: "daemonOperation".to_string(),
+                round,
+                payload: serde_json::json!({"objective": "repair", "risk": "low"}),
+                writable_paths: vec![scratch.to_string_lossy().into_owned()],
+                timeout_secs: Some(60),
+                ..Default::default()
+            };
+            let attempt = DiagnosticAttempt {
+                id: 51 + round as i32,
+                action_id: 31,
+                attempt: 1,
+                status: "running".to_string(),
+                ..Default::default()
+            };
+            let finding = DiagnosticFinding {
+                id: Some(41),
+                fingerprint: "known-abnormal".to_string(),
+                source: "report".to_string(),
+                title: "title".to_string(),
+                source_excerpt: Some("excerpt".to_string()),
+                occurrences: 1,
+                ..Default::default()
+            };
+            worker
+                .remediate(action, attempt, "lease-token".to_string(), finding)
+                .await;
+        }
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-two-abnormal-{}", std::process::id()));
+        let (mut worker, state, scratch) = sandbox_worker(&dir, &server.uri(), Arc::new(KnownFailureDriver));
+        Arc::get_mut(&mut worker.config)
+            .unwrap()
+            .doctor
+            .daily_write_round_budget = Some(2);
+        fail_round(&mut worker, &scratch, 0).await;
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.consecutive_abnormal_writes, 1);
+            assert_eq!(state.write_circuit, WriteCircuit::Closed);
+            assert!(!state.write_claim_pending);
+        }
+        fail_round(&mut worker, &scratch, 1).await;
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.consecutive_abnormal_writes, 2);
+            assert_eq!(state.write_circuit, WriteCircuit::Open);
+            assert!(!state.write_claim_pending);
+        }
         drop(worker);
         std::fs::remove_dir_all(dir).ok();
     }

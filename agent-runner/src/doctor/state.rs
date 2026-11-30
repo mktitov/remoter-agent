@@ -185,6 +185,8 @@ pub struct DoctorState {
     pub consecutive_abnormal_writes: u32,
     pub active_write: Option<ActiveWrite>,
     #[serde(default)]
+    pub unknown_containers: std::collections::BTreeSet<i32>,
+    #[serde(default)]
     pub write_claim_pending: bool,
     #[serde(default)]
     pub active_call: Option<ActiveCall>,
@@ -218,6 +220,7 @@ impl Default for DoctorState {
             write_circuit: WriteCircuit::Closed,
             consecutive_abnormal_writes: 0,
             active_write: None,
+            unknown_containers: std::collections::BTreeSet::new(),
             write_claim_pending: false,
             active_call: None,
             applied_analysis_reset_generation: 0,
@@ -482,6 +485,7 @@ impl DoctorState {
             self.write_circuit = WriteCircuit::Closed;
             self.consecutive_abnormal_writes = 0;
             self.active_write = None;
+            self.unknown_containers.clear();
             self.write_claim_pending = false;
             self.last_error = None;
         }
@@ -678,6 +682,21 @@ impl DoctorState {
             .log_queue
             .iter()
             .position(|problem| problem.next_attempt_at <= now)?;
+        self.log_queue.remove(index)
+    }
+
+    pub fn take_queued(&mut self, fingerprint: &str) -> Option<QueuedProblem> {
+        if let Some(index) = self
+            .report_queue
+            .iter()
+            .position(|problem| problem.fingerprint == fingerprint)
+        {
+            return self.report_queue.remove(index);
+        }
+        let index = self
+            .log_queue
+            .iter()
+            .position(|problem| problem.fingerprint == fingerprint)?;
         self.log_queue.remove(index)
     }
 

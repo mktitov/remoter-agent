@@ -589,6 +589,18 @@ fn prepare_launch_paths(options: &mut LaunchOptions) -> anyhow::Result<()> {
             bail!("Doctor mount {} does not exist", path.display());
         }
     }
+    for path in &options.rw_mounts {
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("canonicalize Doctor writable mount {}", path.display()))?;
+        if canonical != *path {
+            bail!(
+                "Doctor writable mount {} changed target to {} after approval",
+                path.display(),
+                canonical.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1696,6 +1708,20 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("outside trusted workspace"), "{error:#}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn doctor_writable_mount_rechecks_canonical_target_at_launch() {
+        let root = scratch("doctor-mount-swap");
+        let mut parsed = trusted_options(&root);
+        let approved = root.join("approved");
+        fs::create_dir(&approved).unwrap();
+        parsed.rw_mounts = vec![approved.canonicalize().unwrap()];
+        fs::remove_dir(&approved).unwrap();
+        symlink("/etc", &approved).unwrap();
+        let error = prepare_launch_paths(&mut parsed).unwrap_err();
+        assert!(error.to_string().contains("changed target"), "{error:#}");
         fs::remove_dir_all(root).unwrap();
     }
 

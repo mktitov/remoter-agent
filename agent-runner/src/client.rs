@@ -571,6 +571,8 @@ pub struct DoctorControls {
     pub analysis_reset_generation: u64,
     #[serde(default)]
     pub write_reset_generation: u64,
+    #[serde(default)]
+    pub pending_writes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -900,7 +902,9 @@ impl RemoterClient {
             .json(&serde_json::json!({
                 "featureId": feature_id,
                 "title": action.payload.get("title").and_then(serde_json::Value::as_str).unwrap_or("Agent Doctor bug"),
-                "description": action.payload.get("description").and_then(serde_json::Value::as_str).unwrap_or(""),
+                "description": action.payload.get("objective").and_then(serde_json::Value::as_str)
+                    .or_else(|| finding.map(|finding| finding.body.as_str()))
+                    .unwrap_or(""),
                 "taskKind": "bug"
             }))
             .send()
@@ -1552,5 +1556,72 @@ mod tests {
         }))
         .unwrap();
         assert!(action.writable_paths.is_empty());
+    }
+
+    #[test]
+    fn doctor_controls_decode_backend_pending_writes() {
+        let controls: DoctorControls = serde_json::from_value(serde_json::json!({
+            "analysisResetGeneration": 2,
+            "writeResetGeneration": 3,
+            "pendingWrites": 4
+        }))
+        .unwrap();
+        assert_eq!(controls.pending_writes, Some(4));
+    }
+
+    #[tokio::test]
+    async fn create_task_uses_action_objective_as_bug_description() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{body_json, method, path},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/tasks"))
+            .and(body_json(serde_json::json!({
+                "featureId": 2,
+                "title": "Fix build",
+                "description": "Repair the reproducible compiler failure",
+                "taskKind": "bug"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 71,
+                "projectId": 1,
+                "projectName": "remoter",
+                "featureId": 2,
+                "featureDescription": "agent",
+                "title": "Fix build",
+                "description": "Repair the reproducible compiler failure",
+                "taskStatus": "backlog"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/tasks/280/links"))
+            .and(body_json(serde_json::json!({"otherTaskId": 71, "relation": "relates"})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let action = DiagnosticAction {
+            payload: serde_json::json!({
+                "featureId": 2,
+                "title": "Fix build",
+                "objective": "Repair the reproducible compiler failure"
+            }),
+            ..Default::default()
+        };
+        let finding = DiagnosticFinding {
+            source_task_id: Some(280),
+            body: "generic finding body".to_string(),
+            ..Default::default()
+        };
+        let client = RemoterClient::new(&server.uri(), "token", None);
+        assert_eq!(
+            client.create_diagnostic_task(&action, Some(&finding)).await.unwrap(),
+            71
+        );
     }
 }
