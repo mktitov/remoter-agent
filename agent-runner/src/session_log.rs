@@ -6,23 +6,48 @@
 
 use crate::logstore::{NewLogEntry, RunLogger};
 
+type ErrorHandler = std::sync::Arc<dyn Fn(String) + Send + Sync>;
+
 /// Cloneable handle for streaming structured ACP events to one run log.
-#[derive(Clone, Default, Debug)]
-pub struct SessionLogger(Option<RunLogger>);
+#[derive(Clone, Default)]
+pub struct SessionLogger {
+    logger: Option<RunLogger>,
+    error_handler: Option<ErrorHandler>,
+}
+
+impl std::fmt::Debug for SessionLogger {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SessionLogger")
+            .field("enabled", &self.logger.is_some())
+            .field("has_error_handler", &self.error_handler.is_some())
+            .finish()
+    }
+}
 
 impl SessionLogger {
     /// Creates a logger backed by a concrete [`RunLogger`].
     pub fn new(logger: RunLogger) -> Self {
-        Self(Some(logger))
+        Self {
+            logger: Some(logger),
+            error_handler: None,
+        }
+    }
+
+    pub fn with_error_handler(logger: RunLogger, handler: impl Fn(String) + Send + Sync + 'static) -> Self {
+        Self {
+            logger: Some(logger),
+            error_handler: Some(std::sync::Arc::new(handler)),
+        }
     }
 
     /// Creates a no-op logger (used by the stub driver and in tests).
     pub fn noop() -> Self {
-        Self(None)
+        Self::default()
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.0.is_some()
+        self.logger.is_some()
     }
 
     pub fn log_prompt(&self, text: impl Into<String>) {
@@ -42,6 +67,14 @@ impl SessionLogger {
     }
 
     pub fn log_error(&self, text: impl Into<String>) {
+        let text = text.into();
+        if let Some(handler) = &self.error_handler {
+            handler(text.clone());
+        }
+        self.log(NewLogEntry::error(text));
+    }
+
+    pub fn log_retryable_error(&self, text: impl Into<String>) {
         self.log(NewLogEntry::error(text));
     }
 
@@ -60,7 +93,7 @@ impl SessionLogger {
     }
 
     fn log(&self, entry: NewLogEntry) {
-        if let Some(logger) = &self.0 {
+        if let Some(logger) = &self.logger {
             logger.log(entry);
         }
     }
@@ -99,6 +132,62 @@ pub fn tool_status_str(status: &agent_client_protocol::schema::v1::ToolCallStatu
 
 impl From<Option<RunLogger>> for SessionLogger {
     fn from(logger: Option<RunLogger>) -> Self {
-        Self(logger)
+        Self {
+            logger,
+            error_handler: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structured_errors_reach_the_observer_and_run_log() {
+        let dir = std::env::temp_dir().join(format!("remoter-session-errors-{}", std::process::id()));
+        let store = crate::logstore::LogStore::new(&crate::config::LogsConfig {
+            dir: Some(dir.clone()),
+            retention_days: 7,
+        })
+        .unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let logger = SessionLogger::with_error_handler(store.open_run(7, 11).unwrap(), {
+            let seen = seen.clone();
+            move |error| seen.lock().unwrap().push(error)
+        });
+        logger.log_error("remoter-mcp is unavailable");
+        assert_eq!(seen.lock().unwrap().as_slice(), ["remoter-mcp is unavailable"]);
+        let (entries, _) = store.read(7, 11, None, None, None).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.text.as_deref() == Some("remoter-mcp is unavailable"))
+        );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn retryable_errors_stay_in_the_run_log_without_notifying_doctor() {
+        let dir = std::env::temp_dir().join(format!("remoter-session-retry-{}", std::process::id()));
+        let store = crate::logstore::LogStore::new(&crate::config::LogsConfig {
+            dir: Some(dir.clone()),
+            retention_days: 7,
+        })
+        .unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let logger = SessionLogger::with_error_handler(store.open_run(7, 12).unwrap(), {
+            let seen = seen.clone();
+            move |error| seen.lock().unwrap().push(error)
+        });
+        logger.log_retryable_error("stalled after 30s idle — sending session/cancel");
+        assert!(seen.lock().unwrap().is_empty());
+        let (entries, _) = store.read(7, 12, None, None, None).unwrap();
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.text.as_deref() == Some("stalled after 30s idle — sending session/cancel"))
+        );
+        std::fs::remove_dir_all(dir).ok();
     }
 }
