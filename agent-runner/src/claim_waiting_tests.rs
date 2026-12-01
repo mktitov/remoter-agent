@@ -507,7 +507,8 @@ kind = "stub"
     let log_store = LogStore::new(&config.logs).unwrap();
     let client = RemoterClient::new(&backend.url, "tok", None);
     let driver = Arc::new(ScriptedDriver::new(&backend.url, steps));
-    let daemon = Daemon::new(config, client.clone(), driver.clone(), log_store);
+    let driver_factory = crate::driver::DriverFactory::new(&config).with_driver(driver.clone());
+    let daemon = Daemon::new(config, client.clone(), driver_factory, log_store);
     Harness {
         daemon,
         backend,
