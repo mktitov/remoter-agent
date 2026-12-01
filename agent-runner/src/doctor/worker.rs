@@ -16,7 +16,7 @@ use super::state::{
 };
 use crate::client::{
     DiagnosticAction, DiagnosticAttempt, DiagnosticAttemptFinish, DiagnosticAttemptProgress, DiagnosticFinding,
-    DoctorStatusUpdate, RemoterClient, doctor_budget_usage,
+    DoctorStatus, DoctorStatusUpdate, RemoterClient, doctor_budget_usage,
 };
 use crate::config::Config;
 use crate::doctor_config::TokenBucket;
@@ -513,12 +513,21 @@ impl Worker {
         if !half_open_probe {
             return true;
         }
-        if let Err(error) = self.publish_heartbeat().await {
-            tracing::warn!(target: "remoter_agent::doctor", %error, "delaying half-open probe until its heartbeat is confirmed");
+        let confirmed = match self.publish_heartbeat().await {
+            Ok(status) if status.analysis_circuit == "halfOpen" => true,
+            Ok(status) => {
+                tracing::warn!(target: "remoter_agent::doctor", backend_circuit = %status.analysis_circuit, "delaying half-open probe because backend did not save halfOpen");
+                false
+            }
+            Err(error) => {
+                tracing::warn!(target: "remoter_agent::doctor", %error, "delaying half-open probe until its heartbeat is confirmed");
+                false
+            }
+        };
+        if !confirmed {
             self.requeue(problem.clone());
-            return false;
         }
-        true
+        confirmed
     }
 
     async fn blocked_finding(&self, reason: &str) {
@@ -1299,7 +1308,7 @@ impl Worker {
         }
     }
 
-    async fn publish_heartbeat(&self) -> Result<(), crate::client::ClientError> {
+    async fn publish_heartbeat(&self) -> Result<DoctorStatus, crate::client::ClientError> {
         let now = Utc::now();
         let update = {
             let active_runs = self.active_runs.lock().expect("Doctor active runs poisoned");
@@ -1364,13 +1373,13 @@ impl Worker {
                 write_reset_applied: state.applied_write_reset_generation,
             }
         };
-        self.client.put_doctor_status(&update).await?;
+        let status = self.client.put_doctor_status(&update).await?;
         if let Some(reason) = update.blocked_reason.as_deref()
             && !matches!(reason, "write_disabled" | "conflicting_run" | "state_error")
         {
             self.blocked_finding(reason).await;
         }
-        Ok(())
+        Ok(status)
     }
 }
 
@@ -1461,6 +1470,7 @@ fn failure_class(error: &DriverError) -> FailureClass {
 mod tests {
     use super::*;
     use std::path::Path;
+    use wiremock::ResponseTemplate;
 
     #[derive(Clone, Default)]
     struct CountDriver(Arc<std::sync::atomic::AtomicUsize>);
@@ -1681,6 +1691,41 @@ mod tests {
         }
     }
 
+    fn saved_doctor_status(request: &wiremock::Request) -> ResponseTemplate {
+        let status = serde_json::from_slice::<serde_json::Value>(&request.body).unwrap();
+        ResponseTemplate::new(200).set_body_json(status)
+    }
+
+    struct EchoDoctorStatus;
+
+    impl wiremock::Respond for EchoDoctorStatus {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            saved_doctor_status(request)
+        }
+    }
+
+    struct OpenDoctorStatus;
+
+    impl wiremock::Respond for OpenDoctorStatus {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let mut status = serde_json::from_slice::<serde_json::Value>(&request.body).unwrap();
+            status["analysisCircuit"] = serde_json::json!("open");
+            ResponseTemplate::new(200).set_body_json(status)
+        }
+    }
+
+    struct ApiPutResponder;
+
+    impl wiremock::Respond for ApiPutResponder {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            if request.url.path() == "/api/v1/agent/doctor-status" {
+                saved_doctor_status(request)
+            } else {
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"fingerprint": "blocked"}))
+            }
+        }
+    }
+
     fn heartbeat_circuits(requests: &[wiremock::Request]) -> Vec<String> {
         requests
             .iter()
@@ -1697,21 +1742,19 @@ mod tests {
     #[tokio::test]
     async fn half_open_failure_keeps_second_probe_blocked() {
         use wiremock::{
-            Mock, MockServer, ResponseTemplate,
+            Mock, MockServer,
             matchers::{method, path, path_regex},
         };
 
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(path("/api/v1/agent/doctor-status"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+            .respond_with(EchoDoctorStatus)
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
             .and(path_regex("^/api/v1/agent/diagnostic-findings/"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "fingerprint": "blocked"
-            })))
+            .respond_with(ApiPutResponder)
             .mount(&server)
             .await;
         let dir = std::env::temp_dir().join(format!("remoter-doctor-half-open-failure-{}", std::process::id()));
@@ -1757,21 +1800,19 @@ mod tests {
     #[tokio::test]
     async fn half_open_success_publishes_closed_before_draining_queue() {
         use wiremock::{
-            Mock, MockServer, ResponseTemplate,
+            Mock, MockServer,
             matchers::{method, path, path_regex},
         };
 
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(path("/api/v1/agent/doctor-status"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+            .respond_with(EchoDoctorStatus)
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
             .and(path_regex("^/api/v1/agent/diagnostic-findings/"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "fingerprint": "blocked"
-            })))
+            .respond_with(ApiPutResponder)
             .mount(&server)
             .await;
         let dir = std::env::temp_dir().join(format!("remoter-doctor-half-open-success-{}", std::process::id()));
@@ -1840,6 +1881,35 @@ mod tests {
         assert!(state.active_call.is_none());
         assert_eq!(state.log_queue.len(), 2);
         drop(state);
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn backend_open_response_to_half_open_heartbeat_never_starts_probe() {
+        use wiremock::{
+            Mock, MockServer,
+            matchers::{method, path},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/api/v1/agent/doctor-status"))
+            .respond_with(OpenDoctorStatus)
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-half-open-backend-open-{}", std::process::id()));
+        let driver = BlockingDriver::new([Ok("{\"outcome\":\"notImportant\"}".to_string())]);
+        let (worker, state, _) = sandbox_worker(&dir, &server.uri(), Arc::new(driver.clone()));
+        queue_two_findings_behind_open_circuit(&state);
+
+        worker.process_next_problem().await;
+        assert_eq!(driver.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(driver.read_only_calls.lock().unwrap().is_empty());
+        assert_eq!(state.lock().unwrap().analysis_circuit, AnalysisCircuit::Open);
+        assert_eq!(state.lock().unwrap().log_queue.len(), 2);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(heartbeat_circuits(&requests), ["halfOpen"]);
         drop(worker);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -2041,9 +2111,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "fingerprint": "blocked"
-            })))
+            .respond_with(ApiPutResponder)
             .mount(&server)
             .await;
         let dir = std::env::temp_dir().join(format!("remoter-doctor-permanent-{}", std::process::id()));
@@ -2125,7 +2193,7 @@ mod tests {
 
     #[tokio::test]
     async fn hanging_container_teardown_times_out_and_opens_circuit() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use wiremock::{Mock, MockServer, matchers::method};
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -2133,9 +2201,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "fingerprint": "blocked"
-            })))
+            .respond_with(ApiPutResponder)
             .mount(&server)
             .await;
         let dir = std::env::temp_dir().join(format!("remoter-doctor-hanging-rm-{}", std::process::id()));
@@ -2206,7 +2272,7 @@ mod tests {
 
     #[tokio::test]
     async fn hanging_container_start_times_out_before_model_call() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use wiremock::{Mock, MockServer, matchers::method};
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -2214,9 +2280,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "fingerprint": "blocked"
-            })))
+            .respond_with(ApiPutResponder)
             .mount(&server)
             .await;
         let dir = std::env::temp_dir().join(format!("remoter-doctor-hanging-docker-{}", std::process::id()));
@@ -2299,9 +2363,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "fingerprint": "blocked"
-            })))
+            .respond_with(ApiPutResponder)
             .mount(&server)
             .await;
         let dir = std::env::temp_dir().join(format!("remoter-doctor-lease-{}", std::process::id()));
@@ -2390,7 +2452,7 @@ mod tests {
 
     #[tokio::test]
     async fn report_placeholder_backlog_outlives_analysis_queue_limit() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use wiremock::{Mock, MockServer, matchers::method};
 
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
@@ -2519,7 +2581,7 @@ mod tests {
 
     #[tokio::test]
     async fn blocked_write_never_claims_an_action() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use wiremock::{Mock, MockServer, matchers::method};
 
         #[derive(Clone, Copy)]
         enum Case {
@@ -2536,9 +2598,7 @@ mod tests {
         ] {
             let server = MockServer::start().await;
             Mock::given(method("PUT"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                    "fingerprint": "blocked"
-                })))
+                .respond_with(ApiPutResponder)
                 .mount(&server)
                 .await;
             let dir = std::env::temp_dir().join(format!("remoter-doctor-preflight-{name}-{}", std::process::id()));
@@ -2710,9 +2770,7 @@ mod tests {
             .await;
         Mock::given(method("PUT"))
             .and(path(&finding_path))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "fingerprint": "blocked"
-            })))
+            .respond_with(ApiPutResponder)
             .expect(1)
             .mount(&server)
             .await;
@@ -2855,13 +2913,11 @@ mod tests {
 
     #[tokio::test]
     async fn unpersisted_claim_marker_prevents_backend_claim() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use wiremock::{Mock, MockServer, matchers::method};
 
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "fingerprint": "blocked"
-            })))
+            .respond_with(ApiPutResponder)
             .mount(&server)
             .await;
         let dir = std::env::temp_dir().join(format!("remoter-doctor-claim-save-{}", std::process::id()));
@@ -2926,9 +2982,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "fingerprint": "blocked"
-            })))
+            .respond_with(ApiPutResponder)
             .mount(&server)
             .await;
         let dir = std::env::temp_dir().join(format!("remoter-doctor-pending-writes-{}", std::process::id()));
@@ -2949,7 +3003,7 @@ mod tests {
 
     #[tokio::test]
     async fn known_write_failures_open_circuit_only_after_two_abnormal_rounds() {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use wiremock::{Mock, MockServer, matchers::method};
 
         async fn fail_round(worker: &mut Worker, scratch: &Path, round: u32) {
             let action = DiagnosticAction {

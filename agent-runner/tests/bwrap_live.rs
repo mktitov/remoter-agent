@@ -22,7 +22,8 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,30 @@ const DEVENV_READY_TIMEOUT: Duration = Duration::from_secs(240);
 struct Tools {
     bwrap: PathBuf,
     slirp4netns: PathBuf,
+}
+
+struct MarkerDriver {
+    calls: Arc<AtomicUsize>,
+    marker: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl remoter_agent::driver::AgentDriver for MarkerDriver {
+    async fn run(
+        &self,
+        _spec: remoter_agent::driver::RunSpec,
+    ) -> Result<remoter_agent::driver::RunOutcome, remoter_agent::driver::RunFailure> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        fs::write(&self.marker, "model was called").unwrap();
+        Ok(remoter_agent::driver::RunOutcome {
+            session_id: None,
+            text: String::new(),
+            input_tokens: Some(0),
+            output_tokens: Some(0),
+            model: None,
+            thinking: None,
+        })
+    }
 }
 
 struct TestDir {
@@ -811,38 +836,171 @@ test -z "${REMOTER_AGENT_TOKEN:-}${REMOTER_API_URL:-}${SSH_AUTH_SOCK:-}${DOCKER_
 #[tokio::test]
 #[ignore = "real NixOS Doctor host-write guard integration — run manually"]
 async fn doctor_host_write_is_rejected_before_any_model_process() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path, path_regex},
+    };
+
     if prerequisites("doctor_host_write_is_rejected_before_any_model_process").is_none() {
         return;
     }
+    let server = MockServer::start().await;
     let dir = TestDir::new("doctor-host-write");
     let spec = dir.launch_spec("run", false);
     let approved = dir.path.join("approved");
+    let marker = approved.join("model-called");
+    let kimi_config = dir.path.join("kimi-config.toml");
+    let mcp_command = dir.path.join("remoter-mcp");
     fs::create_dir_all(&approved).unwrap();
+    fs::write(
+        &kimi_config,
+        "triage_model = \"kimi-code/kimi-for-coding\"\nanalysis_model = \"kimi-code/k3\"\n",
+    )
+    .unwrap();
+    fs::write(&mcp_command, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut permissions = fs::metadata(&mcp_command).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    fs::set_permissions(&mcp_command, permissions).unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agent/diagnostic-findings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+            "id": 41,
+            "fingerprint": "finding-fp",
+            "source": "report",
+            "status": "needsAction",
+            "title": "repair",
+            "sourceExcerpt": "failure",
+            "occurrences": 1,
+            "evidence": {"samples": []},
+            "analysisPending": true
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agent/diagnostic-findings/finding-fp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 41,
+            "fingerprint": "finding-fp",
+            "source": "report",
+            "status": "needsAction",
+            "title": "repair",
+            "sourceExcerpt": "failure",
+            "occurrences": 1,
+            "evidence": {"samples": []}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agent/doctor-controls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v1/agent/doctor-status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "analysisCircuit": "closed"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex("^/api/v1/agent/diagnostic-findings/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 41,
+            "fingerprint": "blocked"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/agent/diagnostic-actions/claim-next"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "action": {
+                "id": 31,
+                "findingId": 41,
+                "kind": "daemonOperation",
+                "round": 0,
+                "payload": {"objective": "repair", "risk": "low"},
+                "approvedWritablePaths": [approved.to_string_lossy()]
+            },
+            "attempt": {"id": 51, "actionId": 31, "attempt": 1, "status": "running"},
+            "claimToken": "lease-token"
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/agent/diagnostic-actions/claim-next"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/agent/diagnostic-attempts/51/finish"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+        .expect(1)
+        .mount(&server)
+        .await;
+
     let toml = format!(
-        "api_url = \"http://localhost\"\nworkspace_root = \"{}\"\n\n[execution]\nmode = \"host\"\n\n[doctor]\nwrite_enabled = true\nsource_dir = \"{}\"\nallowed_write_roots = [\"{}\"]\n\n[driver]\nkind = \"stub\"",
+        "api_url = \"{}\"\nworkspace_root = \"{}\"\n\n[execution]\nmode = \"host\"\n\n[doctor]\nenabled = true\nwrite_enabled = true\nsource_dir = \"{}\"\nallowed_write_roots = [\"{}\"]\ntriage_daily_token_budget = 0\nanalysis_daily_token_budget = 0\nremediation_daily_token_budget = 100\ndaily_write_round_budget = 1\n\n[driver]\nkind = \"kimi-acp\"\nkimi_config = \"{}\"\nremoter_mcp_command = \"{}\"",
+        server.uri(),
         dir.path.display(),
         spec.worktree.display(),
         dir.path.display(),
+        kimi_config.display(),
+        mcp_command.display(),
     );
-    let config = remoter_agent::config::Config::from_toml_str(&toml, Some("token".to_string())).unwrap();
-    let action = remoter_agent::client::DiagnosticAction {
-        writable_paths: vec![approved.to_string_lossy().into_owned()],
-        ..Default::default()
+    let config = Arc::new(remoter_agent::config::Config::from_toml_str(&toml, Some("token".to_string())).unwrap());
+    let log_store = remoter_agent::logstore::LogStore::new(&remoter_agent::config::LogsConfig {
+        dir: Some(dir.path.join("logs")),
+        retention_days: 7,
+    })
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let driver = MarkerDriver {
+        calls: calls.clone(),
+        marker: marker.clone(),
     };
-    let error = remoter_agent::doctor::sandbox::WriteScope::validate(&config, &action)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("host write is forbidden"), "{error}");
+    let handle = remoter_agent::doctor::DoctorHandle::start(
+        config,
+        remoter_agent::client::RemoterClient::new(&server.uri(), "token", None),
+        Arc::new(driver),
+        log_store,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| request.url.path() == "/api/v1/agent/diagnostic-attempts/51/finish")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    handle.shutdown().await;
 
-    let scope = remoter_agent::doctor::sandbox::WriteScope {
-        writable_paths: vec![approved.canonicalize().unwrap()],
-    };
-    let error = match remoter_agent::doctor::sandbox::start(&config, 901, false, Some(&scope)).await {
-        Ok(_) => panic!("host write fell back to a host runtime"),
-        Err(error) => error.to_string(),
-    };
-    assert!(error.contains("host write is forbidden"), "{error}");
-    assert!(!approved.join("model-called").exists());
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "host write reached the model driver");
+    assert!(!marker.exists(), "host fallback created the model marker");
+    let requests = server.received_requests().await.unwrap();
+    let finish = requests
+        .iter()
+        .find(|request| request.url.path() == "/api/v1/agent/diagnostic-attempts/51/finish")
+        .unwrap();
+    let finish: serde_json::Value = serde_json::from_slice(&finish.body).unwrap();
+    assert_eq!(finish["status"], "failed");
+    assert!(
+        finish["resultError"]
+            .as_str()
+            .unwrap()
+            .contains("host write is forbidden"),
+        "{finish}"
+    );
 }
 
 fn strings(values: &[&str]) -> Vec<String> {

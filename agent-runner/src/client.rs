@@ -598,6 +598,12 @@ pub struct DoctorStatusUpdate {
     pub write_reset_applied: u64,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoctorStatus {
+    pub analysis_circuit: String,
+}
+
 pub fn doctor_budget_usage(used: u64, limit: u64) -> (u64, u64) {
     if limit == 0 { (1, 1) } else { (used, limit) }
 }
@@ -1004,14 +1010,14 @@ impl RemoterClient {
         Self::decode_unit(resp).await
     }
 
-    pub async fn put_doctor_status(&self, body: &DoctorStatusUpdate) -> Result<(), ClientError> {
+    pub async fn put_doctor_status(&self, body: &DoctorStatusUpdate) -> Result<DoctorStatus, ClientError> {
         let resp = self
             .auth_request(self.http.put(format!("{}/api/v1/agent/doctor-status", self.base_url)))
             .json(body)
             .send()
             .await
             .map_err(ClientError::transport)?;
-        Self::decode_unit(resp).await
+        Self::decode(resp).await
     }
 
     pub async fn doctor_controls(&self) -> Result<DoctorControls, ClientError> {
@@ -1301,13 +1307,13 @@ mod tests {
         });
         Mock::given(method("PUT"))
             .and(path("/api/v1/agent/doctor-status"))
-            .and(body_json(expected))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+            .and(body_json(expected.clone()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(expected))
             .expect(1)
             .mount(&server)
             .await;
         let client = RemoterClient::new(&server.uri(), "token", None);
-        client
+        let status = client
             .put_doctor_status(&DoctorStatusUpdate {
                 budget_day: chrono::NaiveDate::from_ymd_opt(2026, 11, 23).unwrap(),
                 triage_tokens_used: 1,
@@ -1330,6 +1336,7 @@ mod tests {
             })
             .await
             .unwrap();
+        assert_eq!(status.analysis_circuit, "closed");
     }
 
     #[tokio::test]
