@@ -734,27 +734,45 @@ fn doctor_sandbox_has_scoped_writes_and_no_credentials() {
     let dir = TestDir::new("doctor-sandbox");
     let mut spec = dir.launch_spec("run", false);
     let approved = dir.path.join("approved");
+    let kimi_config = dir.path.join("kimi-config.toml");
+    let reference = dir.path.join("reference");
+    let daemon_token = dir.path.join("daemon-token");
+    let ssh_socket = dir.path.join("ssh-agent.sock");
+    let docker_socket = dir.path.join("docker.sock");
     fs::create_dir_all(&approved).unwrap();
-    let secret = dir.path.join("host-secret");
-    fs::write(&secret, "must not be visible").unwrap();
+    fs::create_dir_all(&reference).unwrap();
+    fs::write(&kimi_config, "daemon model config").unwrap();
+    fs::write(reference.join("pinned.txt"), "reference").unwrap();
+    fs::write(&daemon_token, "must not be visible").unwrap();
+    let _ssh_agent = std::os::unix::net::UnixListener::bind(&ssh_socket).unwrap();
+    let _docker_daemon = std::os::unix::net::UnixListener::bind(&docker_socket).unwrap();
     spec.doctor = true;
     spec.writable_paths = vec![approved.clone()];
+    spec.read_only_paths = vec![kimi_config.clone(), reference.clone()];
     spec.env.extend([
         ("REMOTER_AGENT_TOKEN".to_string(), "must-not-leak".to_string()),
-        ("SSH_AUTH_SOCK".to_string(), "/tmp/must-not-leak".to_string()),
-        ("DOCKER_HOST".to_string(), "unix:///var/run/docker.sock".to_string()),
+        ("SSH_AUTH_SOCK".to_string(), ssh_socket.to_string_lossy().into_owned()),
+        ("DOCKER_HOST".to_string(), format!("unix://{}", docker_socket.display())),
     ]);
     let script = r#"
 set -eu
 worktree=$1
 approved=$2
-secret=$3
+daemon_token=$3
+kimi_config=$4
+reference=$5
+ssh_socket=$6
+docker_socket=$7
 printf 'approved-write\n' > "$approved/result"
-if printf 'forbidden\n' > "$worktree/forbidden" 2>/dev/null; then
-    echo 'Doctor source was writable' >&2
-    exit 1
-fi
-test ! -e "$secret"
+for target in "$worktree/forbidden" "$kimi_config" "$reference/forbidden"; do
+    if printf 'forbidden\n' > "$target" 2>/dev/null; then
+        echo "read-only or unapproved path was writable: $target" >&2
+        exit 1
+    fi
+done
+test ! -e "$daemon_token"
+test ! -e "$ssh_socket"
+test ! -e "$docker_socket"
 test ! -S /var/run/docker.sock
 test -z "${REMOTER_AGENT_TOKEN:-}${REMOTER_API_URL:-}${SSH_AUTH_SOCK:-}${DOCKER_HOST:-}"
 "#;
@@ -768,7 +786,11 @@ test -z "${REMOTER_AGENT_TOKEN:-}${REMOTER_API_URL:-}${SSH_AUTH_SOCK:-}${DOCKER_
             "doctor-test".to_string(),
             spec.worktree.to_string_lossy().into_owned(),
             approved.to_string_lossy().into_owned(),
-            secret.to_string_lossy().into_owned(),
+            daemon_token.to_string_lossy().into_owned(),
+            kimi_config.to_string_lossy().into_owned(),
+            reference.to_string_lossy().into_owned(),
+            ssh_socket.to_string_lossy().into_owned(),
+            docker_socket.to_string_lossy().into_owned(),
         ],
         "doctor-sandbox",
     )
@@ -780,6 +802,47 @@ test -z "${REMOTER_AGENT_TOKEN:-}${REMOTER_API_URL:-}${SSH_AUTH_SOCK:-}${DOCKER_
         output.stderr
     );
     assert_eq!(fs::read_to_string(approved.join("result")).unwrap(), "approved-write\n");
+    assert_eq!(fs::read_to_string(&kimi_config).unwrap(), "daemon model config");
+    assert_eq!(fs::read_to_string(reference.join("pinned.txt")).unwrap(), "reference");
+    assert!(!spec.worktree.join("forbidden").exists());
+    assert!(!reference.join("forbidden").exists());
+}
+
+#[tokio::test]
+#[ignore = "real NixOS Doctor host-write guard integration — run manually"]
+async fn doctor_host_write_is_rejected_before_any_model_process() {
+    if prerequisites("doctor_host_write_is_rejected_before_any_model_process").is_none() {
+        return;
+    }
+    let dir = TestDir::new("doctor-host-write");
+    let spec = dir.launch_spec("run", false);
+    let approved = dir.path.join("approved");
+    fs::create_dir_all(&approved).unwrap();
+    let toml = format!(
+        "api_url = \"http://localhost\"\nworkspace_root = \"{}\"\n\n[execution]\nmode = \"host\"\n\n[doctor]\nwrite_enabled = true\nsource_dir = \"{}\"\nallowed_write_roots = [\"{}\"]\n\n[driver]\nkind = \"stub\"",
+        dir.path.display(),
+        spec.worktree.display(),
+        dir.path.display(),
+    );
+    let config = remoter_agent::config::Config::from_toml_str(&toml, Some("token".to_string())).unwrap();
+    let action = remoter_agent::client::DiagnosticAction {
+        writable_paths: vec![approved.to_string_lossy().into_owned()],
+        ..Default::default()
+    };
+    let error = remoter_agent::doctor::sandbox::WriteScope::validate(&config, &action)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("host write is forbidden"), "{error}");
+
+    let scope = remoter_agent::doctor::sandbox::WriteScope {
+        writable_paths: vec![approved.canonicalize().unwrap()],
+    };
+    let error = match remoter_agent::doctor::sandbox::start(&config, 901, false, Some(&scope)).await {
+        Ok(_) => panic!("host write fell back to a host runtime"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("host write is forbidden"), "{error}");
+    assert!(!approved.join("model-called").exists());
 }
 
 fn strings(values: &[&str]) -> Vec<String> {

@@ -127,6 +127,9 @@ kind = "kimi-acp"    # dry-run = "stub"; real ACP agents = "kimi-acp" or "openco
 #   "/var/lib/remoter-agent/workspace",
 #   "/var/lib/remoter-agent/doctor-scratch",
 # ]
+# read_only_paths = ["/opt/remoter-agent/reference"] # extra files/dirs mounted read-only
+# Approved writable paths may not contain, or be contained by, source_dir,
+# driver.kimi_config or any read_only_paths entry (symlinks are revalidated).
 # container_image = "remoter-agent-doctor:local" # container mode only; no sidecars
 # State, queues, UTC counters and circuits are atomically persisted in
 # <workspace_root>/doctor-state.json. Write runs only in bwrap/container mode.

@@ -156,17 +156,23 @@ Doctor write is independently disabled by default. Approved remediation runs for
 one round, in a continuing session, with transcript/progress reporting and a
 read-only verification analysis afterwards. Host mode supports only read-only
 analysis through the same enforced bwrap isolation as `execution.mode = "bwrap"`;
-host write is always rejected. Source/config/reference data stay read-only and
-approved paths must canonicalize under `allowed_write_roots`. Host execution never
-falls back to an unsandboxed process. Container mode uses `doctor.container_image` and a dedicated
-container without project sidecars. Doctor sessions receive neither repository
-MCP configuration nor the daemon token, Docker socket or SSH agent.
+host write is always rejected. `doctor.source_dir`, `driver.kimi_config` and every
+`doctor.read_only_paths` entry are mounted read-only. Approved paths must
+canonicalize under `allowed_write_roots` and may not overlap any of those protected
+paths in either direction, including a writable parent mount. Canonical paths and
+symlinks are revalidated immediately before launch. Host execution never falls
+back to an unsandboxed process. Container mode uses `doctor.container_image` and a
+dedicated container without project sidecars. Doctor sessions receive neither
+repository MCP configuration nor the daemon token, Docker socket or SSH agent.
 
 An unknown write result, timeout or restart during write opens the write circuit
 immediately and is never retried automatically. Closing it requires the human
 reset generation after transcript review. Analysis circuit cooldown permits one
-read-only half-open probe. Flood guard and blocked stages preserve queued and
-approved work and create deduplicated system findings for human action.
+read-only half-open probe. Its `halfOpen` heartbeat must be acknowledged before
+the ACP call starts; success publishes `closed`, failure publishes `open`, and no
+second probe starts while the first is active or until a failed probe's next
+cooldown. Flood guard and blocked stages preserve queued and approved work and
+create deduplicated system findings for human action.
 
 ## The port contract (spec §5.8)
 

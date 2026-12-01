@@ -562,14 +562,21 @@ impl DoctorState {
 
     pub fn requeue(&mut self, mut problem: QueuedProblem) {
         self.merge_active(&mut problem);
-        if self.analysis_circuit == AnalysisCircuit::HalfOpen
+        let owns_active_call = self
+            .active_call
+            .as_ref()
+            .is_some_and(|active| active.problem.fingerprint == problem.fingerprint);
+        if owns_active_call
+            && self.analysis_circuit == AnalysisCircuit::HalfOpen
             && self.active_call.as_ref().is_some_and(|active| active.half_open_probe)
         {
             self.analysis_circuit = AnalysisCircuit::Open;
             self.analysis_opened_at = Some(Utc::now().timestamp());
             self.analysis_half_open_probe = false;
         }
-        self.active_call = None;
+        if owns_active_call {
+            self.active_call = None;
+        }
         if problem.source == ProblemSource::Report {
             self.report_queue.push_front(problem);
         } else {

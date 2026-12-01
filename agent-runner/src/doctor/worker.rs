@@ -198,7 +198,7 @@ impl Worker {
         }
     }
 
-    async fn process_next_problem(&mut self) {
+    async fn process_next_problem(&self) {
         let now = Utc::now();
         let (mut problem, mut bucket, allowed) = {
             let mut state = self.state.lock().expect("Doctor state poisoned");
@@ -269,6 +269,9 @@ impl Worker {
                 }
             }
         }
+        if !self.confirm_half_open_probe(&problem, half_open_probe).await {
+            return;
+        }
 
         let prompt = if bucket == TokenBucket::Triage {
             model::triage_prompt(&problem)
@@ -298,11 +301,11 @@ impl Worker {
         if bucket == TokenBucket::Triage {
             match model::parse_triage(&outcome.text) {
                 Ok(TriageOutcome::Ignore) => {
-                    self.model_success();
+                    self.model_success().await;
                     self.complete(problem);
                 }
                 Ok(TriageOutcome::NeedsDeepAnalysis) => {
-                    self.model_success();
+                    self.model_success().await;
                     self.deep_analysis(problem).await;
                 }
                 Err(error) => {
@@ -312,7 +315,7 @@ impl Worker {
         } else {
             match model::parse_analysis(&outcome.text) {
                 Ok(response) => {
-                    self.model_success();
+                    self.model_success().await;
                     self.finish_analysis(problem, response).await;
                 }
                 Err(error) => {
@@ -322,7 +325,7 @@ impl Worker {
         }
     }
 
-    async fn deep_analysis(&mut self, mut problem: QueuedProblem) {
+    async fn deep_analysis(&self, mut problem: QueuedProblem) {
         let allowed = {
             let mut state = self.state.lock().expect("Doctor state poisoned");
             let allowed = state.begin_call(TokenBucket::Analysis, &self.config.doctor, Utc::now());
@@ -344,7 +347,7 @@ impl Worker {
             }
             allowed
         };
-        let BeginCall::Allowed { .. } = allowed else {
+        let BeginCall::Allowed { half_open_probe } = allowed else {
             let reason = match allowed {
                 BeginCall::Blocked(reason) => reason,
                 BeginCall::Allowed { .. } => unreachable!(),
@@ -352,6 +355,9 @@ impl Worker {
             self.blocked_finding(&reason).await;
             return;
         };
+        if !self.confirm_half_open_probe(&problem, half_open_probe).await {
+            return;
+        }
         let result = self
             .invoke_model(
                 &problem,
@@ -369,7 +375,7 @@ impl Worker {
                 problem.session_id = outcome.session_id.clone().or(problem.session_id);
                 match model::parse_analysis(&outcome.text) {
                     Ok(response) => {
-                        self.model_success();
+                        self.model_success().await;
                         self.finish_analysis(problem, response).await;
                     }
                     Err(error) => {
@@ -382,7 +388,7 @@ impl Worker {
         }
     }
 
-    async fn finish_analysis(&mut self, mut problem: QueuedProblem, response: AnalysisResponse) {
+    async fn finish_analysis(&self, mut problem: QueuedProblem, response: AnalysisResponse) {
         let existing_backend_finding =
             problem.finding_id.is_some() || problem.placeholder_created || problem.pending_verification;
         let outcome = match response.outcome {
@@ -424,16 +430,18 @@ impl Worker {
         }
     }
 
-    async fn model_failure(&mut self, problem: &QueuedProblem, bucket: TokenBucket, failure: CallFailure) {
-        {
+    async fn model_failure(&self, problem: &QueuedProblem, bucket: TokenBucket, failure: CallFailure) {
+        let half_open_probe = {
             let mut problem = problem.clone();
             problem.session_id = failure.session_id.clone().or(problem.session_id);
             let mut state = self.state.lock().expect("Doctor state poisoned");
+            let half_open_probe = state.active_call.as_ref().is_some_and(|active| active.half_open_probe);
             state.analysis_failure(failure.class, &self.config.doctor, Utc::now());
             state.last_error = Some(model::sanitize(&failure.message));
             state.requeue(problem);
             let _ = self.persist(&state);
-        }
+            half_open_probe
+        };
         let reason = if failure.class == FailureClass::AuthOrQuota {
             "analysis_circuit_open"
         } else {
@@ -442,10 +450,13 @@ impl Worker {
         if bucket != TokenBucket::Remediation {
             self.blocked_finding(reason).await;
         }
+        if half_open_probe && let Err(error) = self.publish_heartbeat().await {
+            tracing::warn!(target: "remoter_agent::doctor", %error, "could not publish open circuit after failed half-open probe");
+        }
     }
 
     async fn protocol_failure(
-        &mut self,
+        &self,
         problem: QueuedProblem,
         bucket: TokenBucket,
         outcome: RunOutcome,
@@ -465,11 +476,18 @@ impl Worker {
         .await;
     }
 
-    fn model_success(&self) {
-        let mut state = self.state.lock().expect("Doctor state poisoned");
-        state.analysis_success();
-        state.last_error = None;
-        let _ = self.persist(&state);
+    async fn model_success(&self) {
+        let half_open_probe = {
+            let mut state = self.state.lock().expect("Doctor state poisoned");
+            let half_open_probe = state.active_call.as_ref().is_some_and(|active| active.half_open_probe);
+            state.analysis_success();
+            state.last_error = None;
+            let _ = self.persist(&state);
+            half_open_probe
+        };
+        if half_open_probe && let Err(error) = self.publish_heartbeat().await {
+            tracing::warn!(target: "remoter_agent::doctor", %error, "could not publish closed circuit after successful half-open probe");
+        }
     }
 
     fn complete(&self, problem: QueuedProblem) {
@@ -489,6 +507,18 @@ impl Worker {
         let mut state = self.state.lock().expect("Doctor state poisoned");
         state.requeue(problem);
         let _ = self.persist(&state);
+    }
+
+    async fn confirm_half_open_probe(&self, problem: &QueuedProblem, half_open_probe: bool) -> bool {
+        if !half_open_probe {
+            return true;
+        }
+        if let Err(error) = self.publish_heartbeat().await {
+            tracing::warn!(target: "remoter_agent::doctor", %error, "delaying half-open probe until its heartbeat is confirmed");
+            self.requeue(problem.clone());
+            return false;
+        }
+        true
     }
 
     async fn blocked_finding(&self, reason: &str) {
@@ -895,10 +925,13 @@ impl Worker {
             }
             allowed
         };
-        let BeginCall::Allowed { .. } = allowed else {
+        let BeginCall::Allowed { half_open_probe } = allowed else {
             self.requeue(problem);
             return;
         };
+        if !self.confirm_half_open_probe(&problem, half_open_probe).await {
+            return;
+        }
         let result = self
             .invoke_model(
                 &problem,
@@ -916,7 +949,7 @@ impl Worker {
                 problem.session_id = outcome.session_id.clone().or(problem.session_id);
                 match model::parse_analysis(&outcome.text) {
                     Ok(response) => {
-                        self.model_success();
+                        self.model_success().await;
                         self.finish_analysis(problem, response).await;
                     }
                     Err(error) => {
@@ -1261,6 +1294,12 @@ impl Worker {
     }
 
     async fn heartbeat(&self) {
+        if let Err(error) = self.publish_heartbeat().await {
+            tracing::debug!(target: "remoter_agent::doctor", %error, "could not publish Doctor heartbeat");
+        }
+    }
+
+    async fn publish_heartbeat(&self) -> Result<(), crate::client::ClientError> {
         let now = Utc::now();
         let update = {
             let active_runs = self.active_runs.lock().expect("Doctor active runs poisoned");
@@ -1325,14 +1364,13 @@ impl Worker {
                 write_reset_applied: state.applied_write_reset_generation,
             }
         };
-        if let Err(error) = self.client.put_doctor_status(&update).await {
-            tracing::debug!(target: "remoter_agent::doctor", %error, "could not publish Doctor heartbeat");
-        }
+        self.client.put_doctor_status(&update).await?;
         if let Some(reason) = update.blocked_reason.as_deref()
             && !matches!(reason, "write_disabled" | "conflicting_run" | "state_error")
         {
             self.blocked_finding(reason).await;
         }
+        Ok(())
     }
 }
 
@@ -1510,6 +1548,59 @@ mod tests {
         }
     }
 
+    #[derive(Clone)]
+    struct BlockingDriver {
+        outcomes: Arc<Mutex<std::collections::VecDeque<Result<String, DriverError>>>>,
+        started: Arc<tokio::sync::Semaphore>,
+        release: Arc<tokio::sync::Semaphore>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        read_only_calls: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl BlockingDriver {
+        fn new(outcomes: impl IntoIterator<Item = Result<String, DriverError>>) -> Self {
+            Self {
+                outcomes: Arc::new(Mutex::new(outcomes.into_iter().collect())),
+                started: Arc::new(tokio::sync::Semaphore::new(0)),
+                release: Arc::new(tokio::sync::Semaphore::new(0)),
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                read_only_calls: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentDriver for BlockingDriver {
+        async fn run(&self, spec: RunSpec) -> Result<RunOutcome, RunFailure> {
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.read_only_calls
+                .lock()
+                .unwrap()
+                .push(spec.doctor.expect("Doctor run options").read_only);
+            self.started.add_permits(1);
+            if call == 0 {
+                self.release.acquire().await.expect("probe release closed").forget();
+            }
+            let outcome = self.outcomes.lock().unwrap().pop_front().expect("scripted outcome");
+            match outcome {
+                Ok(text) => Ok(RunOutcome {
+                    session_id: Some("session-1".to_string()),
+                    text,
+                    input_tokens: Some(1),
+                    output_tokens: Some(2),
+                    model: None,
+                    thinking: None,
+                }),
+                Err(source) => Err(RunFailure {
+                    source,
+                    session_id: Some("session-1".to_string()),
+                    input_tokens: Some(1),
+                    output_tokens: Some(2),
+                }),
+            }
+        }
+    }
+
     fn blocked_worker(
         dir: &Path,
         server_url: &str,
@@ -1571,6 +1662,186 @@ mod tests {
             backend_pending_writes: Mutex::new(None),
         };
         (worker, state, scratch)
+    }
+
+    fn queue_two_findings_behind_open_circuit(state: &SharedState) {
+        let mut state = state.lock().unwrap();
+        state.analysis_circuit = AnalysisCircuit::Open;
+        state.analysis_opened_at = Some(Utc::now().timestamp() - 1801);
+        for title in ["first finding", "second finding"] {
+            state.log_queue.push_back(QueuedProblem::new(
+                ProblemSource::DaemonLog,
+                title.to_string(),
+                "excerpt".to_string(),
+                None,
+                None,
+                Utc::now(),
+                -1,
+            ));
+        }
+    }
+
+    fn heartbeat_circuits(requests: &[wiremock::Request]) -> Vec<String> {
+        requests
+            .iter()
+            .filter(|request| request.url.path() == "/api/v1/agent/doctor-status")
+            .map(|request| {
+                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["analysisCircuit"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn half_open_failure_keeps_second_probe_blocked() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path, path_regex},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/api/v1/agent/doctor-status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path_regex("^/api/v1/agent/diagnostic-findings/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fingerprint": "blocked"
+            })))
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-half-open-failure-{}", std::process::id()));
+        let driver = BlockingDriver::new([Err(DriverError::Transient("probe failed".to_string()))]);
+        let (worker, state, _) = sandbox_worker(&dir, &server.uri(), Arc::new(driver.clone()));
+        queue_two_findings_behind_open_circuit(&state);
+        let worker = Arc::new(worker);
+
+        worker.heartbeat().await;
+        let first = {
+            let worker = worker.clone();
+            tokio::spawn(async move { worker.process_next_problem().await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), driver.started.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        worker.process_next_problem().await;
+        assert_eq!(driver.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.analysis_circuit, AnalysisCircuit::HalfOpen);
+            assert!(state.active_call.as_ref().is_some_and(|active| active.half_open_probe));
+            assert_eq!(state.log_queue.len(), 1);
+        }
+
+        driver.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .unwrap()
+            .unwrap();
+        worker.process_next_problem().await;
+        assert_eq!(driver.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(state.lock().unwrap().analysis_circuit, AnalysisCircuit::Open);
+        assert_eq!(driver.read_only_calls.lock().unwrap().as_slice(), [true]);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(heartbeat_circuits(&requests), ["open", "halfOpen", "open"]);
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn half_open_success_publishes_closed_before_draining_queue() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path, path_regex},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/api/v1/agent/doctor-status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path_regex("^/api/v1/agent/diagnostic-findings/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "fingerprint": "blocked"
+            })))
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-half-open-success-{}", std::process::id()));
+        let driver = BlockingDriver::new([
+            Ok("{\"outcome\":\"notImportant\",\"resolution\":\"recovered\"}".to_string()),
+            Ok("{\"outcome\":\"ignore\"}".to_string()),
+        ]);
+        let (worker, state, _) = sandbox_worker(&dir, &server.uri(), Arc::new(driver.clone()));
+        queue_two_findings_behind_open_circuit(&state);
+        let worker = Arc::new(worker);
+
+        worker.heartbeat().await;
+        let first = {
+            let worker = worker.clone();
+            tokio::spawn(async move { worker.process_next_problem().await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), driver.started.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        worker.process_next_problem().await;
+        assert_eq!(driver.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(state.lock().unwrap().active_call.is_some());
+
+        driver.release.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), first)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.lock().unwrap().analysis_circuit, AnalysisCircuit::Closed);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(heartbeat_circuits(&requests), ["open", "halfOpen", "closed"]);
+
+        worker.process_next_problem().await;
+        assert_eq!(driver.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(driver.read_only_calls.lock().unwrap().as_slice(), [true, true]);
+        assert!(state.lock().unwrap().log_queue.is_empty());
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_half_open_heartbeat_never_starts_probe() {
+        use wiremock::{
+            Mock, MockServer, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/api/v1/agent/doctor-status"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-half-open-heartbeat-{}", std::process::id()));
+        let driver = BlockingDriver::new([Ok("{\"outcome\":\"notImportant\"}".to_string())]);
+        let (worker, state, _) = sandbox_worker(&dir, &server.uri(), Arc::new(driver.clone()));
+        queue_two_findings_behind_open_circuit(&state);
+
+        worker.process_next_problem().await;
+        assert_eq!(driver.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(driver.read_only_calls.lock().unwrap().is_empty());
+        let state = state.lock().unwrap();
+        assert_eq!(state.analysis_circuit, AnalysisCircuit::Open);
+        assert!(state.active_call.is_none());
+        assert_eq!(state.log_queue.len(), 2);
+        drop(state);
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -2357,7 +2628,7 @@ mod tests {
             let driver = ScriptedDriver::new([
                 "{\"outcome\":\"resolved\",\"verificationEvidence\":\"cargo test passed\"}".to_string(),
             ]);
-            let (mut worker, state, _) = sandbox_worker(&dir, &server.uri(), Arc::new(driver.clone()));
+            let (worker, state, _) = sandbox_worker(&dir, &server.uri(), Arc::new(driver.clone()));
             let mut problem = QueuedProblem::new(
                 source,
                 "title".to_string(),
@@ -2477,7 +2748,7 @@ mod tests {
 
         let server = MockServer::start().await;
         let dir = std::env::temp_dir().join(format!("remoter-doctor-dismiss-{}", std::process::id()));
-        let (mut worker, state, _) = blocked_worker(&dir, &server.uri(), false);
+        let (worker, state, _) = blocked_worker(&dir, &server.uri(), false);
         let mut problem = QueuedProblem::new(
             ProblemSource::DaemonLog,
             "retry".to_string(),

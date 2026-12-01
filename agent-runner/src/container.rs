@@ -570,6 +570,28 @@ pub async fn remove_doctor(binary: &str, attempt_id: i32) -> bool {
 }
 
 pub async fn start_doctor(spec: DoctorContainerSpec<'_>) -> Result<DoctorContainer, DriverError> {
+    let mut read_only_mounts = vec![spec.source_dir.canonicalize().map_err(|error| {
+        DriverError::Permanent(format!(
+            "cannot canonicalize Doctor source mount {}: {error}",
+            spec.source_dir.display()
+        ))
+    })?];
+    for path in spec.read_only_paths {
+        let canonical = path.canonicalize().map_err(|error| {
+            DriverError::Permanent(format!(
+                "cannot canonicalize Doctor read-only mount {}: {error}",
+                path.display()
+            ))
+        })?;
+        if canonical != *path {
+            return Err(DriverError::Permanent(format!(
+                "Doctor read-only mount {} changed target to {} before launch",
+                path.display(),
+                canonical.display()
+            )));
+        }
+        read_only_mounts.push(canonical);
+    }
     for path in spec.writable_paths {
         let canonical = path.canonicalize().map_err(|error| {
             DriverError::Permanent(format!(
@@ -581,6 +603,15 @@ pub async fn start_doctor(spec: DoctorContainerSpec<'_>) -> Result<DoctorContain
             return Err(DriverError::Permanent(format!(
                 "Doctor writable mount {} changed target to {} after approval",
                 path.display(),
+                canonical.display()
+            )));
+        }
+        if read_only_mounts
+            .iter()
+            .any(|read_only| canonical.starts_with(read_only) || read_only.starts_with(&canonical))
+        {
+            return Err(DriverError::Permanent(format!(
+                "Doctor writable mount {} overlaps a read-only mount",
                 canonical.display()
             )));
         }

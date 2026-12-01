@@ -589,6 +589,29 @@ fn prepare_launch_paths(options: &mut LaunchOptions) -> anyhow::Result<()> {
             bail!("Doctor mount {} does not exist", path.display());
         }
     }
+    let mut read_only_mounts = if options.doctor {
+        vec![
+            options
+                .worktree
+                .canonicalize()
+                .context("canonicalize Doctor worktree")?,
+        ]
+    } else {
+        Vec::new()
+    };
+    for path in &options.ro_mounts {
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("canonicalize Doctor read-only mount {}", path.display()))?;
+        if canonical != *path {
+            bail!(
+                "Doctor read-only mount {} changed target to {} before launch",
+                path.display(),
+                canonical.display()
+            );
+        }
+        read_only_mounts.push(canonical);
+    }
     for path in &options.rw_mounts {
         let canonical = path
             .canonicalize()
@@ -597,6 +620,15 @@ fn prepare_launch_paths(options: &mut LaunchOptions) -> anyhow::Result<()> {
             bail!(
                 "Doctor writable mount {} changed target to {} after approval",
                 path.display(),
+                canonical.display()
+            );
+        }
+        if read_only_mounts
+            .iter()
+            .any(|read_only| canonical.starts_with(read_only) || read_only.starts_with(&canonical))
+        {
+            bail!(
+                "Doctor writable mount {} overlaps a read-only mount",
                 canonical.display()
             );
         }

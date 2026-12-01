@@ -35,12 +35,7 @@ impl WriteScope {
         if config.execution.mode == ExecutionMode::Host {
             anyhow::bail!("Doctor host write is forbidden; use execution.mode = \"bwrap\" or \"container\"");
         }
-        let source = config.doctor.source_dir.canonicalize().map_err(|error| {
-            anyhow::anyhow!(
-                "cannot canonicalize doctor.source_dir {}: {error}",
-                config.doctor.source_dir.display()
-            )
-        })?;
+        let read_only_paths = protected_paths(config)?;
         let roots = config
             .doctor
             .allowed_write_roots
@@ -64,13 +59,7 @@ impl WriteScope {
                     canonical.display()
                 );
             }
-            if canonical.starts_with(&source) || source.starts_with(&canonical) {
-                anyhow::bail!(
-                    "approved Doctor path {} overlaps read-only source {}",
-                    canonical.display(),
-                    source.display()
-                );
-            }
+            reject_read_only_overlap(&canonical, &read_only_paths)?;
             if !canonical.exists() {
                 std::fs::create_dir_all(&canonical)?;
             }
@@ -82,8 +71,50 @@ impl WriteScope {
     }
 }
 
+fn protected_paths(config: &Config) -> anyhow::Result<Vec<PathBuf>> {
+    let mut paths = vec![config.doctor.source_dir.canonicalize().map_err(|error| {
+        anyhow::anyhow!(
+            "cannot canonicalize doctor.source_dir {}: {error}",
+            config.doctor.source_dir.display()
+        )
+    })?];
+    if config.driver.kind == "kimi-acp" || config.driver.kimi_config.exists() {
+        paths.push(config.driver.kimi_config.canonicalize().map_err(|error| {
+            anyhow::anyhow!(
+                "cannot canonicalize driver.kimi_config {}: {error}",
+                config.driver.kimi_config.display()
+            )
+        })?);
+    }
+    for path in &config.doctor.read_only_paths {
+        paths.push(path.canonicalize().map_err(|error| {
+            anyhow::anyhow!(
+                "cannot canonicalize doctor.read_only_paths entry {}: {error}",
+                path.display()
+            )
+        })?);
+    }
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+fn reject_read_only_overlap(writable: &Path, read_only_paths: &[PathBuf]) -> anyhow::Result<()> {
+    if let Some(read_only) = read_only_paths
+        .iter()
+        .find(|read_only| writable.starts_with(read_only) || read_only.starts_with(writable))
+    {
+        anyhow::bail!(
+            "approved Doctor path {} overlaps read-only source/config/reference path {}",
+            writable.display(),
+            read_only.display()
+        );
+    }
+    Ok(())
+}
+
 fn revalidate_writable_paths(config: &Config, paths: &[PathBuf]) -> anyhow::Result<()> {
-    let source = config.doctor.source_dir.canonicalize()?;
+    let read_only_paths = protected_paths(config)?;
     let roots = config
         .doctor
         .allowed_write_roots
@@ -98,9 +129,7 @@ fn revalidate_writable_paths(config: &Config, paths: &[PathBuf]) -> anyhow::Resu
                 canonical.display()
             );
         }
-        if canonical.starts_with(&source) || source.starts_with(&canonical) {
-            anyhow::bail!("approved Doctor path {} overlaps read-only source", canonical.display());
-        }
+        reject_read_only_overlap(&canonical, &read_only_paths)?;
     }
     Ok(())
 }
@@ -127,6 +156,7 @@ pub async fn start(
 ) -> anyhow::Result<DoctorRuntime> {
     let writable_paths = scope.map(|scope| scope.writable_paths.clone()).unwrap_or_default();
     revalidate_writable_paths(config, &writable_paths)?;
+    let read_only_paths = protected_paths(config)?;
     let agent_home = config.execution.agent_home(&config.workspace_root);
     let source = config.doctor.source_dir.canonicalize().map_err(|error| {
         anyhow::anyhow!(
@@ -136,11 +166,14 @@ pub async fn start(
     })?;
     std::fs::create_dir_all(&agent_home)?;
     let agent_home = agent_home.canonicalize()?;
-    if agent_home.starts_with(&source) || source.starts_with(&agent_home) {
+    if let Some(read_only) = read_only_paths
+        .iter()
+        .find(|path| agent_home.starts_with(path) || path.starts_with(&agent_home))
+    {
         anyhow::bail!(
-            "execution.agent_home {} overlaps doctor.source_dir {}; source would be writable",
+            "execution.agent_home {} overlaps doctor.source_dir or configured read-only path {}",
             agent_home.display(),
-            source.display()
+            read_only.display()
         );
     }
     if config.driver.kind == "kimi-acp" {
@@ -169,7 +202,7 @@ pub async fn start(
                     api_url: crate::bwrap::api_url(&config.api_url),
                     doctor: Some(DoctorBwrap {
                         writable_paths,
-                        read_only_paths: Vec::new(),
+                        read_only_paths,
                     }),
                 }),
                 container: None,
@@ -183,10 +216,10 @@ pub async fn start(
                 docker: &config.execution.docker_binary,
                 attempt_id,
                 image,
-                source_dir: &config.doctor.source_dir,
+                source_dir: &source,
                 agent_home: &agent_home,
                 writable_paths: &writable_paths,
-                read_only_paths: &[],
+                read_only_paths: &read_only_paths,
             })
             .await
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
@@ -275,6 +308,30 @@ mod tests {
             };
             let error = WriteScope::validate(&config, &action).unwrap_err().to_string();
             assert!(error.contains("read-only source"), "{error}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn config_reference_and_their_parent_mounts_can_never_become_writable() {
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-protected-ro-{}", std::process::id()));
+        let source = dir.join("source");
+        let protected = dir.join("protected");
+        let kimi_config = protected.join("kimi-config.toml");
+        let reference = protected.join("reference");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&reference).unwrap();
+        std::fs::write(&kimi_config, "model = \"test\"").unwrap();
+        let mut config = config(&dir, "bwrap", &source);
+        config.driver.kimi_config = kimi_config.clone();
+        config.doctor.read_only_paths = vec![reference.clone()];
+        for path in [kimi_config, reference, protected] {
+            let action = DiagnosticAction {
+                writable_paths: vec![path.to_string_lossy().into_owned()],
+                ..Default::default()
+            };
+            let error = WriteScope::validate(&config, &action).unwrap_err().to_string();
+            assert!(error.contains("read-only source/config/reference"), "{error}");
         }
         std::fs::remove_dir_all(dir).ok();
     }

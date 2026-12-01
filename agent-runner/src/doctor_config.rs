@@ -55,6 +55,8 @@ pub struct DoctorConfig {
     pub write_enabled: bool,
     #[serde(default = "default_allowed_write_roots")]
     pub allowed_write_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub read_only_paths: Vec<PathBuf>,
     /// OCI image used only for Doctor's dedicated container. It is deliberately
     /// separate from project run containers and their sidecars/credentials.
     #[serde(default)]
@@ -88,6 +90,7 @@ impl Default for DoctorConfig {
             flood_cooldown_secs: default_flood_cooldown_secs(),
             write_enabled: false,
             allowed_write_roots: default_allowed_write_roots(),
+            read_only_paths: Vec::new(),
             container_image: None,
         }
     }
@@ -263,4 +266,5 @@ fn default_allowed_write_roots() -> Vec<PathBuf> {
 pub fn expand_paths(config: &mut DoctorConfig, expand: impl Fn(&Path) -> PathBuf) {
     config.source_dir = expand(&config.source_dir);
     config.allowed_write_roots = config.allowed_write_roots.iter().map(|path| expand(path)).collect();
+    config.read_only_paths = config.read_only_paths.iter().map(|path| expand(path)).collect();
 }
