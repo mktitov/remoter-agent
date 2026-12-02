@@ -253,9 +253,11 @@ pub async fn execute(rc: RunContext) {
 
     // Hybrid resume strategy (spec §5.4): resume only where the agent's
     // working memory is worth the most and the session is still young — a
-    // review → implement bounce resumes the succeeded implement run's session
-    // (the agent remembers what it wrote and why, and the human's correction
-    // lands in live context), and a re-plan resumes the succeeded plan run's
+    // review → implement bounce or a waiting → implement resume continues the
+    // succeeded implement run's session (the agent remembers what it wrote and
+    // why, and the human's correction or confirmation lands in live context;
+    // the latter also gets an explicit Human action confirmed prompt section),
+    // and a re-plan resumes the succeeded plan run's
     // session (a fresh, amnesiac session just reports the already-touched
     // worktree as "satisfied" and the human's correction never lands in the
     // plan). Plan → implement and any retry after a failure start fresh: the
@@ -444,7 +446,7 @@ pub async fn execute(rc: RunContext) {
                 // carry no commits), no push/PR, no empty-report nudge (there is
                 // no reviewer yet). Fail-open: a fetch hiccup degrades to the
                 // normal success path.
-                let waiting = matches!(rc.client.task_detail(task_id).await, Ok(d) if d.task_status == "waiting");
+                let mut waiting = matches!(rc.client.task_detail(task_id).await, Ok(d) if d.task_status == "waiting");
                 // Commit guard (spec §5.4 step 5): an implement run the agent
                 // left uncommitted is no success — pushing the empty branch
                 // makes the forge 422 the PR create ("No commits between base
@@ -579,6 +581,7 @@ pub async fn execute(rc: RunContext) {
                 body.session_id = outcome.session_id.clone();
                 body.input_tokens = outcome.input_tokens;
                 body.output_tokens = outcome.output_tokens;
+                waiting = waiting || ticket_is_waiting(&rc).await;
 
                 // Final read-only action check: if actions are still not final,
                 // move to review anyway but note the remaining items on the thread.
@@ -814,7 +817,15 @@ async fn attempt_run(
     result
 }
 
-/// Runs the driver, then ensures the worktree is clean (spec §5.4 step 5).
+/// Waiting is a terminal state for the current agent turn: once the ticket is
+/// paused, no cleanup/finalization nudge may resume the agent automatically.
+/// A detail-fetch failure stays fail-open and preserves the normal gates.
+async fn ticket_is_waiting(rc: &RunContext) -> bool {
+    matches!(rc.client.task_detail(rc.task.id).await, Ok(d) if d.task_status == "waiting")
+}
+
+/// Runs the driver, then ensures the worktree is clean unless the agent paused
+/// the ticket for a human-only step (spec §5.4 step 5).
 async fn run_with_dirty_nudges(
     rc: &RunContext,
     run_id: i32,
@@ -824,6 +835,9 @@ async fn run_with_dirty_nudges(
     logger: &SessionLogger,
 ) -> Result<RunOutcome, RunFailure> {
     let outcome = rc.driver.run(spec).await?;
+    if ticket_is_waiting(rc).await {
+        return Ok(outcome);
+    }
     ensure_clean_worktree(rc, run_id, outcome, branch, dir, logger).await
 }
 
@@ -885,6 +899,9 @@ async fn ensure_clean_worktree(
         }
         merged.input_tokens = sum_tokens(merged.input_tokens, nudge_outcome.input_tokens);
         merged.output_tokens = sum_tokens(merged.output_tokens, nudge_outcome.output_tokens);
+        if ticket_is_waiting(rc).await {
+            return Ok(merged);
+        }
 
         match workspace::dirty_status(dir).await {
             Ok(s) if s.is_empty() => return Ok(merged),
@@ -994,6 +1011,9 @@ async fn ensure_final_actions(
             }
         };
 
+        if detail.task_status == "waiting" {
+            return Ok(merged);
+        }
         let pending: Vec<&crate::client::ActionItem> =
             detail.actions.iter().filter(|a| !is_action_final(&a.status)).collect();
 
@@ -1025,6 +1045,9 @@ async fn ensure_final_actions(
         }
         merged.input_tokens = sum_tokens(merged.input_tokens, nudge_outcome.input_tokens);
         merged.output_tokens = sum_tokens(merged.output_tokens, nudge_outcome.output_tokens);
+        if ticket_is_waiting(rc).await {
+            return Ok(merged);
+        }
     }
 
     // After action nudges, re-run the full dirty-worktree check + nudges: the
@@ -1296,14 +1319,55 @@ async fn rollback(rc: &RunContext) {
 /// successful run's targets) with an explanatory thread note, and a human
 /// bounces it back (`review → implement`) once the cause is fixed. A conflict
 /// or forbidden means a human already moved the ticket — leave it there.
-/// The tail of a successful claim-loop run: write the success status, then
-/// either note the pause when the agent moved the ticket to `waiting` mid-run
-/// (`request_human_action`, spec remoter-agent.md §4.3 — the status write
-/// soft-skips, and the empty-report nudge is skipped: there is no reviewer
-/// while the ticket waits) or, for implement runs, nudge about a missing
-/// report.
+/// The tail of a successful claim-loop run. A paused run stays in `waiting`
+/// without attempting an invalid status transition and always gets a pause
+/// note for the next resume; a no-input waiting loop also gets a diagnostic.
+/// Every other run writes its success status, then an implement run gets a
+/// report reminder.
 async fn finalize_success(rc: &RunContext, run_id: i32, waiting: bool) {
     let task_id = rc.task.id;
+    if waiting {
+        let loop_stop = match rc.client.task_detail(task_id).await {
+            Ok(detail) => waiting_loop_stop(&detail, run_id),
+            Err(e) => {
+                tracing::warn!(task_id, run_id, error = %e, "waiting-loop check failed; recording a normal pause");
+                None
+            }
+        };
+        if let Some((previous_run_id, reason)) = loop_stop {
+            note(
+                &rc.client,
+                task_id,
+                format!("run #{run_id} paused: waiting for human action"),
+            )
+            .await;
+            let reason = truncate_with_marker(&reason, MAX_ERROR_BYTES);
+            note(
+                &rc.client,
+                task_id,
+                format!(
+                    "⚠️ [waiting-loop-stop] Автоматическая работа над тикетом #{task_id} остановлена: \
+                     implement run #{run_id} снова перевёл тикет в `waiting` после подтверждения предыдущего \
+                     ожидания (run #{previous_run_id}): запрос повторился без изменений либо исчерпана серия \
+                     resumed-ожиданий без нового комментария человека. Повторный запрос: {reason}\n\n\
+                     Тикет оставлен в `waiting`; автоматический переход в `review` не выполнялся. Проверьте \
+                     внешнее состояние и добавьте комментарий с новыми фактами, затем нажмите \
+                     **«Готово — продолжить»** или выполните штатный ручной переход для возобновления работы."
+                ),
+            )
+            .await;
+            tracing::warn!(task_id, run_id, previous_run_id, "stopped a no-input waiting loop");
+        } else {
+            note(
+                &rc.client,
+                task_id,
+                format!("run #{run_id} paused: waiting for human action"),
+            )
+            .await;
+            tracing::info!(task_id, run_id, "run succeeded; ticket waits for a human action");
+        }
+        return;
+    }
     match rc.client.set_task_status(task_id, rc.kind.success_status()).await {
         Ok(()) => {
             note(
@@ -1332,16 +1396,6 @@ async fn finalize_success(rc: &RunContext, run_id: i32, waiting: bool) {
             )
         }
         Err(e) => tracing::error!(task_id, error = %e, "run succeeded but status transition failed"),
-    }
-    if waiting {
-        note(
-            &rc.client,
-            task_id,
-            format!("run #{run_id} paused: waiting for human action"),
-        )
-        .await;
-        tracing::info!(task_id, run_id, "run succeeded; ticket waits for a human action");
-        return;
     }
     // Report reminder (ticket decision: the agent writes the
     // report text itself — no auto-copy of the summary — but an
@@ -1462,9 +1516,10 @@ const PLAN_INSTRUCTIONS: &str = "## Instructions\nYou are in PLAN-ONLY mode: exp
      ever run between sibling tickets.\n\n\
      If the ticket cannot proceed without a step only a human can perform (external permissions, \
      credentials, manual changes outside the worktree), call the `request_human_action` MCP tool with \
-     a precise, actionable description of that step and end your turn — the ticket waits in the \
-     `waiting` status until the human confirms, then the daemon resumes the work. Never pretend the \
-     human-only step is done.\n";
+     a precise, actionable `description` of that step. The `description` must be readable Markdown: for \
+     larger requests, include a short introduction and, when useful, headings, numbered steps, lists, \
+     and fenced code blocks for commands. End your turn — the ticket waits in the `waiting` status until \
+     the human confirms, then the daemon resumes the work. Never pretend the human-only step is done.\n";
 
 /// Cap for error text stored on the run row and posted to the thread — the
 /// full output stays in the daemon logs (spec §5.6).
@@ -1523,6 +1578,141 @@ fn attachments_section(base_url: &str, attachments: &[AttachmentDto]) -> String 
     s
 }
 
+const WAITING_REASON_PREFIX: &str = "⏳ Ожидание действия человека:";
+const PAUSED_RUN_SUFFIX: &str = " paused: waiting for human action";
+const MAX_WAITING_RESUME_BYTES: usize = 8 * 1024;
+const MAX_NO_INPUT_RESUMED_WAITS: usize = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WaitingResume {
+    previous_run_id: i32,
+    reason: String,
+    human_comment: Option<String>,
+    prior_no_input_waits: usize,
+}
+
+fn paused_run_id(body: &str) -> Option<i32> {
+    body.strip_prefix("run #")?
+        .strip_suffix(PAUSED_RUN_SUFFIX)?
+        .parse()
+        .ok()
+}
+
+fn run_start_index(comments: &[crate::client::CommentDto], run_id: i32) -> Option<usize> {
+    let marker = format!("implement run #{run_id} started");
+    comments.iter().position(|c| c.body.starts_with(&marker))
+}
+
+fn waiting_resume_before_run(
+    runs: &[crate::client::AgentRunDto],
+    comments: &[crate::client::CommentDto],
+    current_run_id: i32,
+    agent_id: Option<i32>,
+) -> Option<WaitingResume> {
+    let current_position = runs.iter().position(|r| r.id == current_run_id)?;
+    let previous = runs[current_position + 1..]
+        .iter()
+        .find(|r| r.kind != crate::supervise::SUPERVISE_RUN_KIND)?;
+    if previous.kind != RunKind::Implement.as_str() || previous.status != "succeeded" {
+        return None;
+    }
+    let pause_index = comments
+        .iter()
+        .position(|c| paused_run_id(&c.body) == Some(previous.id))?;
+    let previous_start = run_start_index(comments, previous.id).unwrap_or(0);
+    let reason = comments[previous_start..pause_index]
+        .iter()
+        .rev()
+        .find_map(|c| c.body.strip_prefix(WAITING_REASON_PREFIX))?
+        .trim()
+        .to_string();
+    let current_start = run_start_index(comments, current_run_id).unwrap_or(comments.len());
+    if comments[pause_index + 1..current_start]
+        .iter()
+        .any(|c| c.body.contains(" run #") && c.body.contains(" started (attempt "))
+    {
+        return None;
+    }
+    let human_comment = agent_id.and_then(|agent_id| {
+        comments[pause_index + 1..current_start]
+            .iter()
+            .filter(|c| c.author_id != agent_id && !c.body.trim().is_empty())
+            .map(|c| c.body.trim().to_string())
+            .reduce(|mut all, body| {
+                all.push_str("\n\n");
+                all.push_str(&body);
+                all
+            })
+    });
+    Some(WaitingResume {
+        previous_run_id: previous.id,
+        reason,
+        human_comment,
+        prior_no_input_waits: 0,
+    })
+}
+
+fn waiting_resume_context(kind: RunKind, detail: &TaskDetail, current_run_id: i32) -> Option<WaitingResume> {
+    if kind != RunKind::Implement {
+        return None;
+    }
+    let runs = detail.runs.as_deref()?;
+    let comments = detail.comments.as_deref()?;
+    let mut resume = waiting_resume_before_run(runs, comments, current_run_id, detail.assignee_id)?;
+    let mut run_id = resume.previous_run_id;
+    while let Some(previous) = waiting_resume_before_run(runs, comments, run_id, detail.assignee_id) {
+        if previous.human_comment.is_some() {
+            break;
+        }
+        resume.prior_no_input_waits += 1;
+        run_id = previous.previous_run_id;
+    }
+    Some(resume)
+}
+
+fn normalize_waiting_reason(reason: &str) -> String {
+    reason
+        .strip_prefix(WAITING_REASON_PREFIX)
+        .unwrap_or(reason)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn waiting_loop_stop(detail: &TaskDetail, current_run_id: i32) -> Option<(i32, String)> {
+    let resume = waiting_resume_context(RunKind::Implement, detail, current_run_id)?;
+    let comments = detail.comments.as_deref()?;
+    let start = run_start_index(comments, current_run_id)?;
+    let reason = comments[start + 1..]
+        .iter()
+        .rev()
+        .find_map(|c| c.body.strip_prefix(WAITING_REASON_PREFIX))?
+        .trim();
+    let no_input_waits = resume.prior_no_input_waits + 1;
+    (normalize_waiting_reason(reason) == normalize_waiting_reason(&resume.reason)
+        || (resume.human_comment.is_none() && no_input_waits >= MAX_NO_INPUT_RESUMED_WAITS))
+        .then(|| (resume.previous_run_id, reason.to_string()))
+}
+
+fn waiting_resume_section(resume: &WaitingResume) -> String {
+    let reason = truncate_with_marker(&resume.reason, MAX_WAITING_RESUME_BYTES);
+    let comment = resume.human_comment.as_deref().map_or_else(
+        || "No comment was left when work was resumed.".to_string(),
+        |comment| truncate_with_marker(comment, MAX_WAITING_RESUME_BYTES),
+    );
+    format!(
+        "## Human action confirmed\nPrevious implement run #{} requested this human-only action:\n\n{}\n\n\
+         The human clicked **«Готово — продолжить»** and confirmed that the action was completed.\n\
+         Comment left when work was resumed:\n\n{}\n\n\
+         Treat this confirmation as new information: verify the external result, continue the remaining work, \
+         and do not repeat the previous request merely because it is present in the session history. A new \
+         `request_human_action` is appropriate only for a different action or when new facts justify it; explain \
+         those changed circumstances explicitly.\n\n",
+        resume.previous_run_id, reason, comment
+    )
+}
+
 /// Builds the prompt: the ticket context block (ticket, prior runs,
 /// conversation) plus per-kind instructions (spec §5.6). The conversation
 /// thread is what makes a `review → implement` bounce steer the next run,
@@ -1567,6 +1757,9 @@ const DEPENDENCY_REPOS_INTRO: &str = "## Dependency repos\nThis feature spans in
      exercise the pairing. Also before finishing, update the ticket report via the `set_task_report` MCP \
      tool with a cross-repo summary: a short summary covering all repositories of the feature — a final \
      run that ends without writing the report silently erases the ticket's existing report.\n\n";
+
+const DEPENDENCY_REPO_TIP_UNKNOWN: &str = "unknown (host-side ls-remote failed; report this daemon/workspace \
+     problem in the ticket thread — do not fetch from the agent sandbox or request Git credentials)";
 
 /// The "## Dependency repos" block (docs/specs/cross-repo-projects.md): only
 /// for the final integration run of a parent with cross-project supervised
@@ -1615,7 +1808,7 @@ async fn dependency_repos_section(rc: &RunContext, detail: &TaskDetail) -> Strin
     for project in &projects {
         let tip = workspace::ls_remote_tip(&rc.config.workspace_root, &project.repo_url, &branch)
             .await
-            .unwrap_or_else(|| "unknown (ls-remote failed — fetch it yourself)".to_string());
+            .unwrap_or_else(|| DEPENDENCY_REPO_TIP_UNKNOWN.to_string());
         s.push_str(&format!(
             "- {} (project #{}), branch `{branch}`, tip `{tip}`\n",
             project.repo_url, project.project_id
@@ -1826,6 +2019,9 @@ fn render_prompt(
         }
         p.push('\n');
     }
+    if let Some(resume) = waiting_resume_context(kind, detail, current_run_id) {
+        p.push_str(&waiting_resume_section(&resume));
+    }
     // Language policy (both run kinds): reasoning in English is cheaper
     // (Cyrillic tokenizes ~2-3x worse) and the strongest for the model, but
     // everything the human reads mirrors the ticket's language.
@@ -1854,8 +2050,12 @@ fn render_prompt(
                 "## Instructions\nImplement the approved plan. Run the project's checks (e.g. `just lint test` or \
                  the repo's equivalent), keep the ticket's actions up to date via the remoter MCP tools, and \
                  **commit your changes to the current branch** (`git add` + `git commit` with a clear message) \
-                 before finishing — the human reviews the branch. If the ticket is about preparing or \
-                 onboarding a project's repository for remoter, call the `get_project_setup_guide` MCP tool \
+                 before finishing — the human reviews the branch. The daemon fetches from origin on the host \
+                 before the run and pushes after it. Use the existing local `origin/<base>` ref; never run \
+                 `git fetch`, `git pull`, or `git push`, and never request Git credentials. If a required ref \
+                 is missing, report a daemon/workspace problem in the ticket thread instead of waiting for \
+                 credentials. If the ticket is about preparing or onboarding a project's repository for \
+                 remoter, call the `get_project_setup_guide` MCP tool \
                  first and follow its guide. Leave the worktree clean — no uncommitted \
                  or untracked leftovers; the daemon checks `git status` after your turn and sends you back to \
                  finish if it is dirty. Never end your turn with background tasks still running — your \
@@ -1864,9 +2064,11 @@ fn render_prompt(
                  before your final message. End with a summary of changes.\n\n\
                  If the next step is one only a human can perform (external permissions, credentials, a \
                  manual environment change), call the `request_human_action` MCP tool with a precise, \
-                 actionable description of the required action and end your turn: the ticket moves to the \
-                 `waiting` status and the daemon resumes the work once the human confirms. Do NOT simulate \
-                 or skip the human-only step, and do NOT finish the run as if the work were complete.\n\n\
+                 actionable `description` of the required action. The `description` must be readable Markdown: \
+                 for larger requests, include a short introduction and, when useful, headings, numbered steps, \
+                 lists, and fenced code blocks for commands. End your turn: the ticket moves to the `waiting` \
+                 status and the daemon resumes the work once the human confirms. Do NOT simulate or skip the \
+                 human-only step, and do NOT finish the run as if the work were complete.\n\n\
                  Action choreography: use `start_action` when you begin work on an action, \
                  `complete_action` when it is done, and `reject_action` with a reason for any step that \
                  is no longer needed or incorrect. Only one action per task may be active at a time. By the \
@@ -2080,7 +2282,7 @@ fn rebase_nudge_prompt(base: &str, branch: &str) -> String {
         "The draft PR for branch `{branch}` is not mergeable into `{base}` because of conflicts.
 \
 \
-Fetch the latest `origin/{base}`, then `git rebase origin/{base}` (or an equivalent merge if the project prefers). Resolve all conflicts, run the project's checks (`just lint` and `just test` or the repo's equivalent), commit everything, and leave the worktree clean (`git status --porcelain` empty). **Do not push** — the daemon pushes the branch after your turn ends."
+The daemon has already refreshed `origin/{base}` on the host. Run `git rebase origin/{base}` (or an equivalent merge if the project prefers). Resolve all conflicts, run the project's checks (`just lint` and `just test` or the repo's equivalent), commit everything, and leave the worktree clean (`git status --porcelain` empty). Never run `git fetch`, `git pull`, or `git push`, and never request Git credentials — the daemon pushes the branch after your turn ends. If `origin/{base}` is missing, report a daemon/workspace problem in the ticket thread instead of fetching or waiting for credentials."
     )
 }
 
@@ -2238,9 +2440,10 @@ async fn ensure_pr_mergeable(
 }
 
 /// The nudge loop of `ensure_pr_mergeable`: up to `MAX_REBASE_NUDGES` rebase
-/// prompts on the resumed session, pushing and rechecking mergeability after
-/// each. The caller brackets it with `services_up`/`services_down`; every
-/// early return here is covered by that trailing down.
+/// prompts on the resumed session. The daemon refreshes origin/<base> on the
+/// host before every prompt, then pushes and rechecks mergeability after each.
+/// The caller brackets it with `services_up`/`services_down`; every early
+/// return here is covered by that trailing down.
 #[allow(clippy::too_many_arguments)]
 async fn rebase_nudge_loop(
     rc: &RunContext,
@@ -2261,6 +2464,19 @@ async fn rebase_nudge_loop(
     let nudge_timeout = Duration::from_secs(rc.config.run_timeout_minutes * 60);
 
     for _nudge in 1..=MAX_REBASE_NUDGES {
+        if let Err(e) = workspace::fetch_branch(wt, base).await {
+            tracing::warn!(task_id, base, error = %e, "rebase nudge: host-side base fetch failed");
+            note(
+                &rc.client,
+                task_id,
+                format!(
+                    "PR is not mergeable into `{base}`: host-side fetch of `origin/{base}` failed ({e}); \
+                     the agent was not started with a stale base — daemon/workspace problem, human help needed"
+                ),
+            )
+            .await;
+            return;
+        }
         let prompt = rebase_nudge_prompt(base, branch);
         let nudge_spec = RunSpec {
             task_id,
@@ -2312,6 +2528,9 @@ async fn rebase_nudge_loop(
                 }
             }
         };
+        if ticket_is_waiting(rc).await {
+            return;
+        }
 
         match workspace::dirty_status(wt).await {
             Ok(s) if !s.is_empty() => {
@@ -2428,6 +2647,7 @@ pub(crate) async fn finish_reporting(client: &RemoterClient, run_id: i32, body: 
 mod tests {
     use super::*;
     use crate::client::{AgentRunDto, CommentDto};
+    use std::path::PathBuf;
 
     /// The `db-up` contract is keyed on the worktree carrying a justfile:
     /// without one the container-mode `just db-up` step is skipped (it would
@@ -2577,6 +2797,16 @@ mod tests {
             assert!(p.contains("`request_human_action`"), "{kind:?}: {p}");
             assert!(p.contains("only a human"), "{kind:?}: {p}");
             assert!(p.contains("`waiting`"), "{kind:?}: {p}");
+            assert!(p.contains("`description` must be readable Markdown"), "{kind:?}: {p}");
+            for expected in [
+                "short introduction",
+                "headings",
+                "numbered steps",
+                "lists",
+                "fenced code blocks for commands",
+            ] {
+                assert!(p.contains(expected), "{kind:?} missing `{expected}`: {p}");
+            }
         }
         let p = render_prompt(
             RunKind::Implement,
@@ -2727,6 +2957,15 @@ mod tests {
             "",
         );
         assert!(!p.contains("Dependency repos"), "{p}");
+    }
+
+    #[test]
+    fn dependency_repo_tip_fallback_reports_host_side_failure() {
+        assert!(DEPENDENCY_REPO_TIP_UNKNOWN.contains("host-side ls-remote failed"));
+        assert!(DEPENDENCY_REPO_TIP_UNKNOWN.contains("daemon/workspace problem"));
+        assert!(DEPENDENCY_REPO_TIP_UNKNOWN.contains("do not fetch from the agent sandbox"));
+        assert!(DEPENDENCY_REPO_TIP_UNKNOWN.contains("request Git credentials"));
+        assert!(!DEPENDENCY_REPO_TIP_UNKNOWN.contains("fetch it yourself"));
     }
 
     fn comment(id: i32, body: String) -> CommentDto {
@@ -3039,6 +3278,133 @@ mod tests {
         assert!(attachments_section("http://api:8181", &[]).is_empty());
     }
 
+    fn waiting_journal() -> (Vec<CommentDto>, Vec<AgentRunDto>) {
+        let comments = vec![
+            comment(1, "implement run #1 started (attempt 1)".into()),
+            comment(2, format!("{WAITING_REASON_PREFIX} Approve the deployment")),
+            comment(3, "run #1 paused: waiting for human action".into()),
+            comment(4, "implement run #2 started (attempt 1)".into()),
+            comment(5, format!("{WAITING_REASON_PREFIX} Configure DNS")),
+            comment(6, "run #2 paused: waiting for human action".into()),
+            comment(7, "implement run #3 started (attempt 1)".into()),
+            comment(8, format!("{WAITING_REASON_PREFIX} A different request")),
+        ];
+        let runs = vec![
+            run_row(3, "implement", "running", None, None),
+            run_row(2, "implement", "succeeded", Some("session-2".into()), None),
+            run_row(1, "implement", "succeeded", Some("session-1".into()), None),
+        ];
+        (comments, runs)
+    }
+
+    #[test]
+    fn resumed_prompt_carries_confirmed_action_and_human_comment() {
+        let (mut comments, runs) = waiting_journal();
+        comments.insert(
+            3,
+            CommentDto {
+                id: 30,
+                author_id: 2,
+                ..comment(30, "Deployment approved; continue.".into())
+            },
+        );
+        comments[4].body = "implement run #2 started (attempt 1)".into();
+        comments.retain(|c| c.id != 5 && c.id != 6 && c.id != 8);
+        let mut d = detail(comments, runs);
+        d.assignee_id = Some(1);
+
+        let p = render_prompt(RunKind::Implement, &d, None, 2, "http://api", &[], "");
+
+        assert!(p.contains("## Human action confirmed"), "{p}");
+        assert!(p.contains("Previous implement run #1"), "{p}");
+        assert!(p.contains("Approve the deployment"), "{p}");
+        assert!(p.contains("«Готово — продолжить»"), "{p}");
+        assert!(p.contains("Deployment approved; continue."), "{p}");
+        assert!(p.contains("do not repeat the previous request"), "{p}");
+    }
+
+    #[test]
+    fn waiting_loop_stops_same_reason_or_second_no_input_resume() {
+        let (comments, runs) = waiting_journal();
+        let mut d = detail(comments, runs);
+        d.assignee_id = Some(1);
+
+        let stop = waiting_loop_stop(&d, 3).expect("second no-input resumed wait must stop");
+        assert_eq!(stop.0, 2);
+        assert_eq!(stop.1, "A different request");
+
+        let mut same = detail(
+            vec![
+                comment(1, "implement run #1 started (attempt 1)".into()),
+                comment(2, format!("{WAITING_REASON_PREFIX} Configure DNS")),
+                comment(3, "run #1 paused: waiting for human action".into()),
+                comment(4, "implement run #2 started (attempt 1)".into()),
+                comment(5, format!("{WAITING_REASON_PREFIX}   configure   dns ")),
+            ],
+            vec![
+                run_row(2, "implement", "running", None, None),
+                run_row(1, "implement", "succeeded", Some("session-1".into()), None),
+            ],
+        );
+        same.assignee_id = Some(1);
+        assert_eq!(waiting_loop_stop(&same, 2).map(|s| s.0), Some(1));
+    }
+
+    #[test]
+    fn different_first_resume_wait_is_legitimate_but_equivalent_repeat_stops() {
+        let comments = vec![
+            comment(1, "implement run #1 started (attempt 1)".into()),
+            comment(2, format!("{WAITING_REASON_PREFIX} Configure DNS")),
+            comment(3, "run #1 paused: waiting for human action".into()),
+            comment(4, "implement run #2 started (attempt 1)".into()),
+            comment(5, format!("{WAITING_REASON_PREFIX} Open the firewall")),
+        ];
+        let runs = vec![
+            run_row(2, "implement", "running", None, None),
+            run_row(1, "implement", "succeeded", Some("session-1".into()), None),
+        ];
+        let mut d = detail(comments, runs);
+        d.assignee_id = Some(1);
+        assert!(waiting_loop_stop(&d, 2).is_none(), "one different action remains legal");
+
+        d.comments.as_mut().unwrap()[4].body = format!("{WAITING_REASON_PREFIX} configure dns");
+        assert!(
+            waiting_loop_stop(&d, 2).is_some(),
+            "same reason stops on the first repeat"
+        );
+        d.comments.as_mut().unwrap().insert(
+            3,
+            CommentDto {
+                author_id: 2,
+                ..comment(30, "New facts from the human".into())
+            },
+        );
+        assert!(
+            waiting_loop_stop(&d, 2).is_some(),
+            "a confirmation comment does not permit an equivalent immediate repeat"
+        );
+    }
+
+    #[test]
+    fn waiting_reason_normalization_handles_prefix_case_and_whitespace() {
+        assert_eq!(
+            normalize_waiting_reason(&format!("{WAITING_REASON_PREFIX}  Approve\n THE   deployment")),
+            "approve the deployment"
+        );
+    }
+
+    #[test]
+    fn waiting_resume_section_bounds_reason_and_comment() {
+        let section = waiting_resume_section(&WaitingResume {
+            previous_run_id: 7,
+            reason: "r".repeat(MAX_WAITING_RESUME_BYTES * 2),
+            human_comment: Some("c".repeat(MAX_WAITING_RESUME_BYTES * 2)),
+            prior_no_input_waits: 0,
+        });
+        assert_eq!(section.matches("[truncated,").count(), 2, "{section}");
+        assert!(section.len() < MAX_WAITING_RESUME_BYTES * 2 + 2048, "{section}");
+    }
+
     /// Hybrid resume strategy (spec §5.4): the newest run decides. A bounce
     /// review → implement resumes the succeeded implement session; a re-plan
     /// resumes the succeeded plan session.
@@ -3132,19 +3498,22 @@ mod tests {
         );
     }
 
-    /// The rebase nudge prompt names the base branch, instructs the agent to
-    /// rebase onto origin/<base>, run checks, leave the worktree clean, and
-    /// explicitly forbids pushing.
+    /// The daemon refreshes origin/<base> before the nudge; the agent rebases
+    /// from that local ref without contacting origin or requesting credentials.
     #[test]
-    fn rebase_nudge_prompt_contains_required_instructions() {
+    fn rebase_nudge_prompt_contains_host_owned_git_contract() {
         let p = rebase_nudge_prompt("main", "agent/task-42-fix");
         assert!(p.contains("agent/task-42-fix"), "{p}");
-        assert!(p.contains("origin/main"), "{p}");
-        assert!(p.contains("git rebase"), "{p}");
-        assert!(p.contains("Do not push"), "{p}");
+        assert!(p.contains("already refreshed `origin/main` on the host"), "{p}");
+        assert!(p.contains("git rebase origin/main"), "{p}");
+        assert!(p.contains("Never run `git fetch`, `git pull`, or `git push`"), "{p}");
+        assert!(p.contains("never request Git credentials"), "{p}");
+        assert!(p.contains("report a daemon/workspace problem"), "{p}");
         assert!(p.contains("just lint"), "{p}");
         assert!(p.contains("just test"), "{p}");
         assert!(p.contains("worktree clean"), "{p}");
+        assert!(!p.contains("Fetch the latest"), "{p}");
+        assert!(!p.contains("fetch it yourself"), "{p}");
     }
 
     fn action_item(id: i32, description: &str, status: &str) -> crate::client::ActionItem {
@@ -3320,6 +3689,27 @@ mod tests {
         assert!(p.contains("reject_action"), "{p}");
         assert!(p.contains("final state"), "{p}");
         assert!(p.contains("daemon checks"), "{p}");
+    }
+
+    #[test]
+    fn implement_prompt_keeps_origin_operations_on_the_host() {
+        let p = render_prompt(
+            RunKind::Implement,
+            &detail(vec![], vec![]),
+            None,
+            999,
+            "http://api",
+            &[],
+            "",
+        );
+        assert!(p.contains("daemon fetches from origin on the host"), "{p}");
+        assert!(p.contains("pushes after it"), "{p}");
+        assert!(p.contains("existing local `origin/<base>` ref"), "{p}");
+        assert!(p.contains("never run `git fetch`, `git pull`, or `git push`"), "{p}");
+        assert!(p.contains("never request Git credentials"), "{p}");
+        assert!(p.contains("report a daemon/workspace problem"), "{p}");
+        assert!(p.contains("instead of waiting for credentials"), "{p}");
+        assert!(!p.contains("fetch it yourself"), "{p}");
     }
 
     /// The action nudge prompt lists every pending action by id and description.
@@ -3613,16 +4003,181 @@ kind = "stub"
         (format!("http://{addr}"), requests)
     }
 
-    /// remoter#162: a run whose agent paused the ticket via
-    /// `request_human_action` finishes as a clean pause — the success status
-    /// write soft-skips (`waiting` is not agent-writable, so the PATCH 403s),
-    /// the thread gets the pause note, and the empty-report nudge is NOT
-    /// posted (there is no reviewer while the ticket waits).
+    #[derive(Default)]
+    struct RecordingRebaseDriver {
+        calls: std::sync::atomic::AtomicUsize,
+        origin_main_tips: tokio::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentDriver for RecordingRebaseDriver {
+        async fn run(&self, spec: RunSpec) -> Result<RunOutcome, RunFailure> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let out = tokio::process::Command::new("git")
+                .current_dir(&spec.cwd)
+                .args(["rev-parse", "origin/main"])
+                .output()
+                .await
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            self.origin_main_tips
+                .lock()
+                .await
+                .push(String::from_utf8(out.stdout).unwrap().trim().to_string());
+            Err(RunFailure::new(
+                DriverError::Permanent("stop after recording the fetched base".to_string()),
+                None,
+            ))
+        }
+    }
+
+    fn test_git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    async fn rebase_git_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, workspace::PreparedWorktree) {
+        let base = std::env::temp_dir().join(format!("remoter-rebase-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src = base.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        test_git(&src, &["init", "-b", "main"]);
+        std::fs::write(src.join("README.md"), "initial\n").unwrap();
+        test_git(&src, &["add", "."]);
+        test_git(
+            &src,
+            &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "initial"],
+        );
+        let origin = base.join("origin.git");
+        test_git(
+            &base,
+            &["clone", "--bare", &src.to_string_lossy(), &origin.to_string_lossy()],
+        );
+        let prepared = workspace::prepare(
+            &base.join("workspace"),
+            1,
+            42,
+            "child ticket",
+            &origin.to_string_lossy(),
+            Some("main"),
+        )
+        .await
+        .unwrap();
+        (base, src, origin, prepared)
+    }
+
+    async fn run_rebase_nudge_for_test(rc: &RunContext, prepared: &workspace::PreparedWorktree) {
+        let mut outcome = RunOutcome {
+            session_id: Some("session-before-rebase".to_string()),
+            text: String::new(),
+            input_tokens: None,
+            output_tokens: None,
+            model: None,
+            thinking: None,
+        };
+        rebase_nudge_loop(
+            rc,
+            99,
+            &SessionLogger::noop(),
+            &prepared.branch,
+            forge::ForgeKind::GitHub,
+            None,
+            "unused",
+            1,
+            "main",
+            &prepared.dir,
+            &[],
+            false,
+            &mut outcome,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn rebase_nudge_refreshes_base_on_host_before_calling_driver() {
+        let (url, requests) = spawn_recording_backend(vec![(200, r#"{"id":1}"#)]).await;
+        let (base, src, origin, prepared) = rebase_git_fixture("fresh-base").await;
+        let old_tip = test_git(&prepared.dir, &["rev-parse", "origin/main"]);
+        std::fs::write(src.join("README.md"), "advanced\n").unwrap();
+        test_git(&src, &["add", "."]);
+        test_git(
+            &src,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-m",
+                "advance base",
+            ],
+        );
+        let new_tip = test_git(&src, &["rev-parse", "HEAD"]);
+        assert_ne!(old_tip, new_tip);
+        test_git(&src, &["push", &origin.to_string_lossy(), "main"]);
+
+        let driver = Arc::new(RecordingRebaseDriver::default());
+        let mut rc = test_run_context(&url);
+        rc.driver = driver.clone();
+        run_rebase_nudge_for_test(&rc, &prepared).await;
+
+        assert_eq!(driver.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(*driver.origin_main_tips.lock().await, vec![new_tip]);
+        let reqs = requests.lock().await;
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        assert!(reqs[0].contains("stop after recording the fetched base"), "{reqs:?}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rebase_nudge_failed_host_fetch_skips_driver_and_posts_diagnostic() {
+        let (url, requests) = spawn_recording_backend(vec![(200, r#"{"id":1}"#)]).await;
+        let (base, _src, _origin, prepared) = rebase_git_fixture("failed-fetch").await;
+        test_git(
+            &prepared.dir,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                &base.join("missing.git").to_string_lossy(),
+            ],
+        );
+        let driver = Arc::new(RecordingRebaseDriver::default());
+        let mut rc = test_run_context(&url);
+        rc.driver = driver.clone();
+
+        run_rebase_nudge_for_test(&rc, &prepared).await;
+
+        assert_eq!(driver.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(driver.origin_main_tips.lock().await.is_empty());
+        let reqs = requests.lock().await;
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        assert!(reqs[0].starts_with("POST /api/v1/tasks/42/comments"), "{reqs:?}");
+        assert!(reqs[0].contains("host-side fetch of `origin/main` failed"), "{reqs:?}");
+        assert!(reqs[0].contains("agent was not started with a stale base"), "{reqs:?}");
+        assert!(reqs[0].contains("daemon/workspace problem"), "{reqs:?}");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// remoter#162: a paused run makes no status write, gets a pause note,
+    /// and skips the empty-report nudge because there is no reviewer yet.
     #[tokio::test]
     async fn finalize_success_notes_pause_and_skips_report_nudge_when_waiting() {
         let (url, requests) = spawn_recording_backend(vec![
-            (403, r#"{"error":"forbidden"}"#), // PATCH /tasks/42/status
-            (200, r#"{"id":1}"#),              // POST /tasks/42/comments
+            (
+                200,
+                r#"{"id":42,"projectId":1,"projectName":"proj","featureId":1,"featureDescription":"feat","title":"t","description":"d","taskStatus":"waiting","assigneeId":null,"assigneeName":null,"comments":[]}"#,
+            ),
+            (200, r#"{"id":1}"#), // POST /tasks/42/comments
         ])
         .await;
         let rc = test_run_context(&url);
@@ -3631,7 +4186,7 @@ kind = "stub"
 
         let reqs = requests.lock().await;
         assert_eq!(reqs.len(), 2, "{reqs:?}");
-        assert!(reqs[0].starts_with("PATCH /api/v1/tasks/42/status"), "{reqs:?}");
+        assert!(reqs[0].starts_with("GET /api/v1/tasks/42"), "{reqs:?}");
         assert!(reqs[1].starts_with("POST /api/v1/tasks/42/comments"), "{reqs:?}");
         assert!(reqs[1].contains("run #99 paused: waiting for human action"), "{reqs:?}");
     }

@@ -296,6 +296,7 @@ pub fn launch_from_args(args: &[String]) -> anyhow::Result<i32> {
     };
 
     let child_pid = read_child_pid(&status.0)?;
+    let user_ns = network_user_namespace(child_pid)?;
     let exit = cloexec_pipe().context("create slirp4netns exit pipe")?;
     let ready = cloexec_pipe().context("create slirp4netns readiness pipe")?;
     processes.slirp_exit = Some(exit.1);
@@ -304,13 +305,18 @@ pub fn launch_from_args(args: &[String]) -> anyhow::Result<i32> {
         .args(["--configure", "--mtu=65520"])
         .arg(format!("--exit-fd={}", exit.0.as_raw_fd()))
         .arg(format!("--ready-fd={}", ready.1.as_raw_fd()))
+        .arg(format!("--userns-path=/proc/self/fd/{}", user_ns.as_raw_fd()))
         .arg(child_pid.to_string())
         .arg("tap0")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
-    pass_fds(&mut network, [exit.0.as_raw_fd(), ready.1.as_raw_fd()]);
+    pass_fds(
+        &mut network,
+        [exit.0.as_raw_fd(), ready.1.as_raw_fd(), user_ns.as_raw_fd()],
+    );
     let network = network.spawn().context("start slirp4netns")?;
+    drop(user_ns);
     processes.slirp = Some(network);
     drop(exit.0);
     drop(ready.1);
@@ -1180,7 +1186,7 @@ fn cloexec_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
-fn pass_fds(command: &mut Command, fds: [RawFd; 2]) {
+fn pass_fds<const N: usize>(command: &mut Command, fds: [RawFd; N]) {
     // SAFETY: the closure only invokes async-signal-safe fcntl and captures plain descriptor values.
     unsafe {
         command.pre_exec(move || {
@@ -1237,6 +1243,21 @@ fn read_child_pid(status: &OwnedFd) -> anyhow::Result<i32> {
         .and_then(|pid| i32::try_from(pid).ok())
         .filter(|pid| *pid > 0)
         .context("bubblewrap status did not contain a valid child-pid")
+}
+
+fn network_user_namespace(child_pid: i32) -> anyhow::Result<OwnedFd> {
+    const NS_GET_USERNS: libc::c_ulong = 0xb701;
+
+    let path = format!("/proc/{child_pid}/ns/net");
+    let network = File::open(&path).with_context(|| format!("open sandbox network namespace {path}"))?;
+    // SAFETY: the namespace descriptor is valid and this ioctl takes no pointer argument.
+    let fd = unsafe { libc::ioctl(network.as_raw_fd(), NS_GET_USERNS) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("get the sandbox network namespace's owning user namespace");
+    }
+    // SAFETY: a successful NS_GET_USERNS ioctl returns a new descriptor owned by the caller.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 fn wait_network_ready(ready: OwnedFd) -> anyhow::Result<()> {
