@@ -261,6 +261,27 @@ printf 'must-not-reach-host\n' > "$outside" 2>/dev/null || :
 }
 
 #[test]
+#[ignore = "real NixOS bwrap/slirp4netns integration — run manually"]
+fn repeated_network_namespace_launches() {
+    let Some(tools) = prerequisites("repeated_network_namespace_launches") else {
+        return;
+    };
+    let dir = TestDir::new("repeated-network-launches");
+    let spec = dir.launch_spec("run", false);
+    for attempt in 0..64 {
+        run_launch(
+            &tools,
+            &spec,
+            "/bin/sh",
+            strings(&["-c", "true"]),
+            &format!("namespace-{attempt}"),
+        )
+        .wait_success();
+    }
+    assert!(run_dirs(&spec.state_root).is_empty());
+}
+
+#[test]
 #[ignore = "real network integration; needs outbound DNS/HTTPS to GitHub"]
 fn network_dns_https_git_and_host_loopback() {
     let Some(tools) = prerequisites("network_dns_https_git_and_host_loopback") else {
