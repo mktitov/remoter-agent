@@ -35,9 +35,10 @@ pub struct RunSpec {
     pub prompt: String,
     /// `plan` or `implement`.
     pub kind: &'static str,
-    /// The ACP session to resume (only bounce review → implement and re-plan
-    /// runs resume — the previous run's session of the same kind, spec §5.4);
-    /// `None` = fresh session. Never used for question runs.
+    /// The ACP session to resume (review → implement bounces, waiting →
+    /// implement resumes, and re-plans use the previous successful session of
+    /// the same kind, spec §5.4); `None` = fresh session. Never used for
+    /// question runs.
     pub resume_session: Option<String>,
     /// Source session for `session/fork` (question runs only). This is a
     /// separate channel from resume: a question must never continue the
