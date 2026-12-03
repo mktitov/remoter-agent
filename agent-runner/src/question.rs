@@ -315,7 +315,14 @@ pub async fn execute(qc: QuestionContext) {
     };
 
     let source_cwd = question_cwd(&qc);
-    let isolated = match QuestionWorktree::create(&source_cwd).await {
+    let isolated = match QuestionWorktree::create(
+        &source_cwd,
+        &qc.config.workspace_root,
+        qc.project.project_id,
+        started.run.id,
+    )
+    .await
+    {
         Ok(worktree) => worktree,
         Err(e) => {
             finish_failure(&qc, &started, format!("question worktree isolation: {e}"), None).await;
@@ -1069,16 +1076,33 @@ impl WorktreeSnapshot {
     }
 }
 
-struct QuestionWorktree {
+#[doc(hidden)]
+pub struct QuestionWorktree {
     path: PathBuf,
     _temp_dir: SnapshotBackup,
 }
 
 impl QuestionWorktree {
-    async fn create(source: &Path) -> Result<Self, String> {
+    #[doc(hidden)]
+    pub async fn create(source: &Path, workspace_root: &Path, project_id: i32, run_id: i32) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
         let snapshot = WorktreeSnapshot::capture(source).await?;
-        let temp_dir = SnapshotBackup::create()?;
-        let path = temp_dir.path.join("worktree");
+        let parent = workspace_root.join(format!("p{project_id}"));
+        std::fs::create_dir_all(&parent)
+            .map_err(|e| format!("create question clone parent {}: {e}", parent.display()))?;
+        let temp_dir = loop {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!("question-{run_id}-{}-{id}", std::process::id()));
+            match create_snapshot_backup_dir(&path) {
+                Ok(()) => break SnapshotBackup { path },
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create question clone directory {}: {e}", path.display())),
+            }
+        };
+        let path = temp_dir.path.clone();
         git_output(
             source,
             &[
@@ -1114,6 +1138,11 @@ impl QuestionWorktree {
             path,
             _temp_dir: temp_dir,
         })
+    }
+
+    #[doc(hidden)]
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 }
 
@@ -1964,7 +1993,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("remoter-question-direct-branch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         init_repo(&dir);
-        let isolated = QuestionWorktree::create(&dir).await.unwrap();
+        let isolated = QuestionWorktree::create(&dir, &dir.join("workspace"), 1, 40)
+            .await
+            .unwrap();
         let before = WorktreeSnapshot::capture_isolated(&isolated.path).await.unwrap();
 
         git_test(&isolated.path, &["branch", "question-side-effect"]);
@@ -2001,7 +2032,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         init_repo(&dir);
         git_test(&dir, &["branch", "other-ticket"]);
-        let isolated = QuestionWorktree::create(&dir).await.unwrap();
+        let isolated = QuestionWorktree::create(&dir, &dir.join("workspace"), 1, 40)
+            .await
+            .unwrap();
         let before = WorktreeSnapshot::capture_isolated(&isolated.path).await.unwrap();
         let third_v1 = commit_test_tree(&dir, &before.head, "third ticket v1");
         git_test(&dir, &["update-ref", "refs/heads/third-ticket", &third_v1]);

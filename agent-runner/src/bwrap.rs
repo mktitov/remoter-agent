@@ -995,6 +995,7 @@ struct TrustedGit {
     gitdir: PathBuf,
     common: PathBuf,
     common_alias: PathBuf,
+    read_only: Vec<(PathBuf, PathBuf)>,
 }
 
 fn add_git_mounts(options: &LaunchOptions, args: &mut Vec<String>, mounts: &mut Mounts) -> anyhow::Result<()> {
@@ -1061,17 +1062,26 @@ fn trusted_main_git(
     let components: Vec<&OsStr> = relative.components().map(|component| component.as_os_str()).collect();
     let [project, leaf] = components.as_slice() else {
         bail!(
-            "main worktree {} does not match p<ID>/wt-<task> or p<ID>/repo",
+            "main worktree {} does not match p<ID>/wt-<task>, p<ID>/repo, or p<ID>/question-<run>",
             worktree.display()
         );
     };
     if !valid_layout_component(project, "p") {
         bail!("main worktree {} has an invalid project directory", worktree.display());
     }
+    if valid_question_component(leaf) {
+        let gitdir = worktree.join(".git");
+        return Ok(TrustedGit {
+            read_only: trusted_question_alternates(&worktree, workspace_root, workspace_alias)?,
+            common_alias: workspace_alias.join(relative).join(".git"),
+            common: gitdir.clone(),
+            gitdir,
+        });
+    }
     let central = *leaf == OsStr::new("repo");
     if !central && !valid_layout_component(leaf, "wt-") {
         bail!(
-            "main worktree {} does not match p<ID>/wt-<task> or p<ID>/repo",
+            "main worktree {} does not match p<ID>/wt-<task>, p<ID>/repo, or p<ID>/question-<run>",
             worktree.display()
         );
     }
@@ -1086,7 +1096,63 @@ fn trusted_main_git(
         gitdir,
         common,
         common_alias,
+        read_only: Vec::new(),
     })
+}
+
+fn valid_question_component(component: &OsStr) -> bool {
+    component
+        .to_str()
+        .and_then(|component| component.strip_prefix("question-"))
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-'))
+}
+
+fn trusted_question_alternates(
+    worktree: &Path,
+    workspace_root: &Path,
+    workspace_alias: &Path,
+) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+    let objects = worktree.join(".git/objects");
+    let path = objects.join("info/alternates");
+    let contents = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let mut mounts = Vec::new();
+    for line in contents.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let supplied = PathBuf::from(line);
+        let absolute = if supplied.is_absolute() {
+            supplied
+        } else {
+            objects.join(supplied)
+        };
+        let canonical = absolute
+            .canonicalize()
+            .with_context(|| format!("resolve question alternate object store {}", absolute.display()))?;
+        canonical.strip_prefix(workspace_root).with_context(|| {
+            format!(
+                "question alternate object store {} is outside trusted workspace {}",
+                canonical.display(),
+                workspace_root.display()
+            )
+        })?;
+        if canonical.file_name() != Some(OsStr::new("objects"))
+            || canonical.parent().and_then(Path::file_name) != Some(OsStr::new(".git"))
+            || !canonical.is_dir()
+        {
+            bail!("question alternate {} is not a Git object store", canonical.display());
+        }
+        if absolute != canonical && !absolute.starts_with(workspace_alias) {
+            bail!(
+                "question alternate object store alias {} is outside trusted workspace {}",
+                absolute.display(),
+                workspace_alias.display()
+            );
+        }
+        mounts.push((canonical, absolute));
+    }
+    Ok(mounts)
 }
 
 fn trusted_reference_git(
@@ -1125,6 +1191,7 @@ fn trusted_reference_git(
             gitdir,
             common,
             common_alias,
+            read_only: Vec::new(),
         },
         workspace_alias.join(relative),
     ))
@@ -1222,6 +1289,10 @@ fn validate_git_metadata(worktree: &Path, expected: &TrustedGit) -> anyhow::Resu
 fn bind_validated_git(args: &mut Vec<String>, mounts: &mut Mounts, git: &TrustedGit, writable: bool) {
     mounts.bind(args, &git.common, &git.common, writable);
     mounts.bind(args, &git.common, &git.common_alias, writable);
+    for (source, destination) in &git.read_only {
+        mounts.bind(args, source, source, false);
+        mounts.bind(args, source, destination, false);
+    }
 }
 
 fn append_path_mounts<I>(args: &mut Vec<String>, mounts: &mut Mounts, entries: I)
@@ -1707,6 +1778,48 @@ mod tests {
         )
         .unwrap();
         assert!(has_bind(&args, "--bind", &central_git, &central_git));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mounts_standalone_question_clone_and_read_only_alternates() {
+        let root = scratch("question-clone");
+        let mut parsed = trusted_options(&root);
+        let source = parsed.worktree.clone();
+        let status = std::process::Command::new("git")
+            .current_dir(&source)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let clone = root.join("p1/question-40-1-0");
+        let status = std::process::Command::new("git")
+            .args(["clone", "--shared", "--no-checkout"])
+            .arg(&source)
+            .arg(&clone)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        parsed.worktree = clone.clone();
+
+        let args = bwrap_arguments(
+            &parsed,
+            &root.join("run"),
+            Path::new("/nix/store/ca"),
+            Path::new("/nix/store/bash"),
+            Path::new("/nix/store/env"),
+            10,
+            11,
+        )
+        .unwrap();
+
+        let clone_git = clone.join(".git");
+        let source_objects = source.join(".git/objects");
+        assert!(has_bind(&args, "--bind", &clone_git, &clone_git));
+        assert!(has_bind(&args, "--ro-bind", &source_objects, &source_objects));
+        assert!(!has_bind(&args, "--bind", &source_objects, &source_objects));
+        let source_git = source.join(".git");
+        assert!(!has_bind(&args, "--bind", &source_git, &source_git));
         fs::remove_dir_all(root).unwrap();
     }
 
