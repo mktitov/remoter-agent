@@ -875,7 +875,13 @@ impl Daemon {
             cancel: cancel.clone(),
             log_store: self.log_store.clone(),
         };
-        let join = tokio::spawn(question_execute(qc));
+        let doctor = self.doctor.clone();
+        let join = tokio::spawn(async move {
+            let Some(_doctor_run_guard) = doctor.acquire_run(task_id, qc.cancel.clone()).await else {
+                return;
+            };
+            question_execute(qc).await;
+        });
         self.running.insert(
             task_id,
             RunningEntry {
@@ -1180,6 +1186,77 @@ kind = "stub"
             !daemon.running.contains_key(&7),
             "wedged run must be removed by shutdown"
         );
+    }
+
+    #[tokio::test]
+    async fn active_doctor_write_blocks_question_before_backend_start_and_ownership() {
+        use crate::doctor::state::{ActiveWrite, DoctorState};
+
+        let (url, requests) = spawn_recording_mock_backend(vec![
+            (
+                200,
+                r#"[{"id":1,"repo_url":"https://forge.example/proj.git","base_branch":"master"}]"#,
+            ),
+            (409, "{}"),
+        ])
+        .await;
+        let mut daemon = test_daemon(&url);
+        let root = daemon.config.workspace_root.clone();
+        let doctor = crate::doctor::DoctorHandle::for_test(
+            DoctorState {
+                active_write: Some(ActiveWrite {
+                    attempt_id: 51,
+                    action_id: 31,
+                    fingerprint: "finding".to_string(),
+                    source_task_id: Some(280),
+                    started_at: chrono::Utc::now(),
+                }),
+                ..DoctorState::default()
+            },
+            Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        );
+        daemon = daemon.with_doctor(doctor);
+        let task = serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "projectId": 1,
+            "projectName": "proj",
+            "featureId": 1,
+            "featureDescription": "feat",
+            "title": "t",
+            "description": "d",
+            "taskStatus": "review",
+            "actionsTotal": 0,
+            "actionsCompleted": 0,
+            "timeSpent": 0,
+            "blocked": false
+        }))
+        .unwrap();
+        let question = crate::client::AgentQuestionDto {
+            id: 9,
+            task_id: 7,
+            body: "q".to_string(),
+            status: "pending".to_string(),
+            answer: None,
+            error: None,
+            run_id: None,
+            source_run_id: Some(4),
+            created_at: None,
+        };
+
+        daemon
+            .launch_question(crate::question::QuestionTrigger { question, task })
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let entry = daemon.running.remove(&7).expect("blocked Q&A stays tracked");
+        entry.cancel.cancel();
+        entry.join.await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1, "Q&A started during Doctor write: {requests:?}");
+        assert!(requests[0].starts_with("GET /api/v1/projects "));
+        assert!(!root.join("question-ownership/9.run").exists());
+        drop(requests);
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[tokio::test]
