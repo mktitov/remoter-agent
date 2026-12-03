@@ -46,6 +46,21 @@ impl DoctorHandle {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_test(state: DoctorState, active_runs: Arc<Mutex<HashSet<i32>>>) -> Self {
+        let (wake, _) = mpsc::channel(1);
+        Self {
+            enabled: true,
+            state: Some(Arc::new(Mutex::new(state))),
+            wake,
+            cancel: CancellationToken::new(),
+            join: Arc::new(Mutex::new(None)),
+            active_runs,
+            queue_config: crate::doctor_config::DoctorConfig::default(),
+            state_path: std::path::PathBuf::new(),
+        }
+    }
+
     pub fn start(
         config: Arc<Config>,
         client: RemoterClient,

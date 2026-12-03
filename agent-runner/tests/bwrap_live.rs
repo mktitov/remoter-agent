@@ -292,6 +292,27 @@ printf 'must-not-reach-host\n' > "$outside" 2>/dev/null || :
 }
 
 #[test]
+#[ignore = "real NixOS bwrap/slirp4netns integration — run manually"]
+fn repeated_network_namespace_launches() {
+    let Some(tools) = prerequisites("repeated_network_namespace_launches") else {
+        return;
+    };
+    let dir = TestDir::new("repeated-network-launches");
+    let spec = dir.launch_spec("run", false);
+    for attempt in 0..64 {
+        run_launch(
+            &tools,
+            &spec,
+            "/bin/sh",
+            strings(&["-c", "true"]),
+            &format!("namespace-{attempt}"),
+        )
+        .wait_success();
+    }
+    assert!(run_dirs(&spec.state_root).is_empty());
+}
+
+#[test]
 #[ignore = "real network integration; needs outbound DNS/HTTPS to GitHub"]
 fn network_dns_https_git_and_host_loopback() {
     let Some(tools) = prerequisites("network_dns_https_git_and_host_loopback") else {
@@ -401,6 +422,90 @@ git log -1 --format='%an <%ae>'
         .unwrap();
     assert!(count.status.success(), "host Git could not read the commit: {count:?}");
     assert_eq!(String::from_utf8_lossy(&count.stdout).trim(), "1");
+}
+
+#[tokio::test]
+#[ignore = "real NixOS bwrap launcher with an isolated question clone"]
+async fn isolated_question_clone_uses_private_git_and_read_only_alternates() {
+    let Some(mut tools) = prerequisites("isolated_question_clone_uses_private_git_and_read_only_alternates") else {
+        return;
+    };
+    if !has_tools(
+        "isolated_question_clone_uses_private_git_and_read_only_alternates",
+        &["git"],
+    ) {
+        return;
+    }
+    let dir = TestDir::new("question-clone");
+    let python = find_tool("python3").unwrap();
+    let slirp = dir.path.join("slirp-readiness.py");
+    fs::write(
+        &slirp,
+        format!(
+            "#!{}\nimport os, sys, time\nready = next(int(arg.split('=', 1)[1]) for arg in sys.argv if arg.startswith('--ready-fd='))\nos.write(ready, b'1')\nwhile True: time.sleep(3600)\n",
+            python.display()
+        ),
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&slirp).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    fs::set_permissions(&slirp, permissions).unwrap();
+    tools.slirp4netns = slirp;
+    let mut spec = dir.launch_spec("run", false);
+    let source = spec.worktree.clone();
+    let workspace_root = spec.state_root.parent().unwrap().to_path_buf();
+    fs::write(source.join("tracked.txt"), "before\n").unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "tracked.txt"],
+        vec![
+            "-c",
+            "user.email=test@remoter",
+            "-c",
+            "user.name=test",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    ] {
+        let status = Command::new("git").current_dir(&source).args(args).status().unwrap();
+        assert!(status.success());
+    }
+    let isolated = remoter_agent::question::QuestionWorktree::create(&source, &workspace_root, 249, 40)
+        .await
+        .unwrap();
+    spec.worktree = isolated.path().to_path_buf();
+    let script = r#"set -eu
+git rev-parse --verify HEAD
+test -f .git/objects/info/alternates
+objects=$(cat .git/objects/info/alternates)
+test -d "$objects"
+if printf 'forbidden\n' > "$objects/remoter-question-bwrap-forbidden" 2>/dev/null; then
+    echo 'shared object store was writable' >&2
+    exit 1
+fi
+git branch question-bwrap-side-effect
+git rev-parse --verify refs/heads/question-bwrap-side-effect
+"#;
+    run_launch(&tools, &spec, "/bin/sh", strings(&["-c", script]), "question-clone").wait_success();
+
+    let branch = Command::new("git")
+        .current_dir(isolated.path())
+        .args(["rev-parse", "refs/heads/question-bwrap-side-effect"])
+        .output()
+        .unwrap();
+    assert!(branch.status.success(), "private question ref is missing: {branch:?}");
+    let source_branch = Command::new("git")
+        .current_dir(&source)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/question-bwrap-side-effect",
+        ])
+        .status()
+        .unwrap();
+    assert!(!source_branch.success(), "question ref leaked into the source clone");
 }
 
 #[test]

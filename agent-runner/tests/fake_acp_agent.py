@@ -34,6 +34,8 @@ Env knobs:
   FAKE_AGENT_EMPTY=1  — end the turn with no streamed text (zero-output tests).
   FAKE_AGENT_NO_ALLOW=1 — offer only a reject permission option (the driver
                         must cancel the request, not pick the reject).
+  FAKE_AGENT_MUTATE_WORKTREE=1 — write tracked/untracked/ignored files, switch
+                        branch, and commit before answering session/prompt.
   FAKE_AGENT_FAIL_PROMPT_ON_SESSION — comma-separated session ids whose
                         session/prompt gets a JSON-RPC error ("total message
                         size exceeds limit", the provider context-limit
@@ -42,10 +44,12 @@ Env knobs:
 
 import json
 import os
+import re
 import subprocess
 import sys
 
 capture_path = os.environ.get("FAKE_AGENT_CAPTURE")
+state_path = os.environ.get("FAKE_AGENT_STATE")
 hang = os.environ.get("FAKE_AGENT_HANG") == "1"
 hang_marker = os.environ.get("FAKE_AGENT_HANG_MARKER")
 ignore_cancel = os.environ.get("FAKE_AGENT_IGNORE_CANCEL") == "1"
@@ -57,6 +61,9 @@ no_allow = os.environ.get("FAKE_AGENT_NO_ALLOW") == "1"
 response_text = os.environ.get("FAKE_AGENT_RESPONSE")
 skip_callbacks = os.environ.get("FAKE_AGENT_SKIP_CALLBACKS") == "1"
 resume_any = os.environ.get("FAKE_AGENT_RESUME_ANY") == "1"
+no_fork = os.environ.get("FAKE_AGENT_NO_FORK") == "1"
+echo_context = os.environ.get("FAKE_AGENT_ECHO_CONTEXT") == "1"
+mutate_worktree = os.environ.get("FAKE_AGENT_MUTATE_WORKTREE") == "1"
 fail_prompt_on_session = [
     s for s in os.environ.get("FAKE_AGENT_FAIL_PROMPT_ON_SESSION", "").split(",") if s
 ]
@@ -68,19 +75,25 @@ if pidfile:
 
 # Config options advertised by this fake agent. The driver is expected to call
 # `session/set_config_option` for any per-kind model/thinking configuration.
-# Like the real kimi CLI, the `thinking` choices depend on the current model:
-# `kimi-code/kimi-for-coding` accepts only "on" (console: On / Off unsupported).
+# Like the real kimi CLI, the `thinking` choices depend on the current model.
+# Kimi 0.41 offers low/high/max for `kimi-code/kimi-for-coding`. The synthetic
+# default model offers low/max/on so tests can prove refreshed options are used.
 current_model = "default-model"
 
 
 def config_options():
-    thinking = [
-        {"value": "low", "name": "Low"},
-        {"value": "high", "name": "High"},
-        {"value": "max", "name": "Max"},
-    ]
     if current_model == "kimi-code/kimi-for-coding":
-        thinking = [{"value": "on", "name": "On"}]
+        thinking = [
+            {"value": "low", "name": "Low"},
+            {"value": "high", "name": "High"},
+            {"value": "max", "name": "Max"},
+        ]
+    else:
+        thinking = [
+            {"value": "low", "name": "Low"},
+            {"value": "max", "name": "Max"},
+            {"value": "on", "name": "On"},
+        ]
     return [
         {
             "id": "model",
@@ -129,12 +142,44 @@ def chunk(session_id, text):
     })
 
 
+def prompt_text(prompt_msg):
+    return "\n".join(
+        block.get("text", "")
+        for block in prompt_msg["params"].get("prompt", [])
+        if block.get("type") == "text"
+    )
+
+
+def mutate_question_worktree():
+    if not mutate_worktree:
+        return
+    with open("tracked.txt", "w") as f:
+        f.write("container question write\n")
+    with open("untracked.txt", "w") as f:
+        f.write("container question untracked\n")
+    os.makedirs(".cache", exist_ok=True)
+    with open(".cache/question.tmp", "w") as f:
+        f.write("container question ignored\n")
+    subprocess.run(["git", "checkout", "-q", "-b", "question-side-effect"], check=True)
+    subprocess.run(["git", "add", "tracked.txt"], check=True)
+    subprocess.run([
+        "git", "-c", "user.email=test@remoter", "-c", "user.name=test",
+        "commit", "-qm", "container question commit",
+    ], check=True)
+    record({"worktree_mutated": True})
+
+
 def finish_turn(prompt_msg):
+    mutate_question_worktree()
     sid = prompt_msg["params"]["sessionId"]
     if response_text is not None:
         record({"response": response_text})
+    reply = response_text if response_text is not None else "world"
+    if echo_context:
+        markers = re.findall(r"SECRET-[A-Za-z0-9-]+", "\n".join(histories.get(sid, [])))
+        reply = markers[-1] if markers else "NO_CONTEXT"
     if not empty:
-        chunk(sid, response_text if response_text is not None else "world")
+        chunk(sid, reply)
     send({
         "jsonrpc": "2.0",
         "id": prompt_msg["id"],
@@ -148,6 +193,20 @@ def finish_turn(prompt_msg):
 next_req = 0
 pending = {}  # our request id -> ("permission" | "elicitation", prompt_msg)
 session_count = 0
+histories = {"known-session": []}
+if state_path and os.path.exists(state_path):
+    with open(state_path) as f:
+        state = json.load(f)
+    session_count = state["session_count"]
+    histories = state["histories"]
+
+
+def save_state():
+    if state_path:
+        with open(state_path, "w") as f:
+            json.dump({"session_count": session_count, "histories": histories}, f)
+
+
 hung_prompt = None  # session/prompt msg being hung (FAKE_AGENT_HANG)
 
 for line in sys.stdin:
@@ -183,21 +242,42 @@ for line in sys.stdin:
 
     method = msg["method"]
     if method == "initialize":
+        capabilities = {} if no_fork else {"sessionCapabilities": {"fork": {}}}
         send({"jsonrpc": "2.0", "id": msg["id"],
-              "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+              "result": {"protocolVersion": 1, "agentCapabilities": capabilities}})
     elif method == "session/new":
         session_count += 1
+        sid = "sess-%d" % session_count
+        histories[sid] = []
+        save_state()
         record({"session_new": {
+            "sessionId": sid,
             "cwd": msg["params"].get("cwd"),
             "mcpServers": msg["params"].get("mcpServers", []),
         }})
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {
-            "sessionId": "sess-%d" % session_count,
+            "sessionId": sid,
+            "configOptions": config_options(),
+        }})
+    elif method == "session/fork":
+        source = msg["params"].get("sessionId")
+        if source not in histories:
+            record({"session_fork": {"source": source, "error": "no such session"}})
+            send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32002, "message": "no such session"}})
+            continue
+        session_count += 1
+        sid = "sess-%d" % session_count
+        histories[sid] = list(histories[source])
+        save_state()
+        record({"session_fork": {"source": source, "sessionId": sid, "inherited": list(histories[source])}})
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "sessionId": sid,
             "configOptions": config_options(),
         }})
     elif method == "session/resume":
-        record({"session_resume": msg["params"].get("sessionId")})
-        if msg["params"].get("sessionId") == "known-session" or resume_any:
+        sid = msg["params"].get("sessionId")
+        record({"session_resume": sid})
+        if sid == "known-session" or resume_any or sid in histories:
             send({"jsonrpc": "2.0", "id": msg["id"], "result": {
                 "configOptions": config_options(),
             }})
@@ -237,7 +317,9 @@ for line in sys.stdin:
             subprocess.Popen(["sleep", "60"], stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=subprocess.DEVNULL)
             os._exit(1)
         sid = msg["params"]["sessionId"]
-        record({"prompt": msg["params"].get("prompt")})
+        histories.setdefault(sid, []).append(prompt_text(msg))
+        save_state()
+        record({"prompt": msg["params"].get("prompt"), "sessionId": sid, "history": list(histories[sid])})
         if quota:
             record({"prompt_quota": sid})
             send({"jsonrpc": "2.0", "id": msg["id"],
@@ -253,7 +335,7 @@ for line in sys.stdin:
         if skip_callbacks:
             finish_turn(msg)
             continue
-        if not empty:
+        if not empty and not echo_context:
             chunk(sid, "Hello, ")
         # Reject is listed first: the driver must still pick the allow option.
         options = (

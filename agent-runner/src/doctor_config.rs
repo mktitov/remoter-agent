@@ -215,7 +215,7 @@ fn default_triage_model() -> String {
     "kimi-code/kimi-for-coding".to_string()
 }
 fn default_triage_thinking() -> String {
-    "on".to_string()
+    "high".to_string()
 }
 fn default_analysis_model() -> String {
     "kimi-code/k3".to_string()

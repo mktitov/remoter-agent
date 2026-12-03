@@ -1180,6 +1180,8 @@ impl Worker {
             prompt,
             kind: "doctor",
             resume_session,
+            fork_session: None,
+            fallback_prompt: None,
             branch: String::new(),
             env: vec![
                 ("CI".to_string(), "1".to_string()),
@@ -2629,6 +2631,40 @@ mod tests {
             drop(worker);
             std::fs::remove_dir_all(dir).ok();
         }
+    }
+
+    #[tokio::test]
+    async fn active_question_guard_blocks_doctor_write_claiming() {
+        use wiremock::{Mock, MockServer, matchers::method};
+
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ApiPutResponder)
+            .mount(&server)
+            .await;
+        let dir = std::env::temp_dir().join(format!("remoter-doctor-question-conflict-{}", std::process::id()));
+        let (mut worker, state, active_runs) = blocked_worker(&dir, &server.uri(), true);
+        let doctor = crate::doctor::DoctorHandle::for_test(DoctorState::default(), active_runs);
+        let _question_guard = doctor.acquire_run(7, CancellationToken::new()).await.unwrap();
+
+        worker.process_next_write().await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.url.path() == "/api/v1/agent/doctor-status"),
+            "active Q&A must publish conflicting_run"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.url.path() != "/api/v1/agent/diagnostic-actions/claim-next"),
+            "Doctor claimed a write during active Q&A"
+        );
+        assert!(!state.lock().unwrap().write_claim_pending);
+        drop(worker);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
