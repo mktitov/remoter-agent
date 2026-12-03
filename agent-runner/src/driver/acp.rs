@@ -680,8 +680,8 @@ async fn resume_session(
 /// daemon is misconfigured relative to the agent CLI version.
 ///
 /// Option choices can depend on options set earlier in the same loop (kimi:
-/// the `thinking` select's values change with the selected `model` — e.g.
-/// `kimi-code/kimi-for-coding` accepts only `on`). Each successful
+/// the `thinking` select's values change with the selected `model`; Kimi 0.41
+/// offers `low`/`high`/`max` for `kimi-code/kimi-for-coding`). Each successful
 /// `set_config_option` response carries the full refreshed option set, so
 /// subsequent options are validated against that, not the initial snapshot.
 async fn apply_config_options(

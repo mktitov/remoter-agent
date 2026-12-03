@@ -75,19 +75,25 @@ if pidfile:
 
 # Config options advertised by this fake agent. The driver is expected to call
 # `session/set_config_option` for any per-kind model/thinking configuration.
-# Like the real kimi CLI, the `thinking` choices depend on the current model:
-# `kimi-code/kimi-for-coding` accepts only "on" (console: On / Off unsupported).
+# Like the real kimi CLI, the `thinking` choices depend on the current model.
+# Kimi 0.41 offers low/high/max for `kimi-code/kimi-for-coding`. The synthetic
+# default model offers low/max/on so tests can prove refreshed options are used.
 current_model = "default-model"
 
 
 def config_options():
-    thinking = [
-        {"value": "low", "name": "Low"},
-        {"value": "high", "name": "High"},
-        {"value": "max", "name": "Max"},
-    ]
     if current_model == "kimi-code/kimi-for-coding":
-        thinking = [{"value": "on", "name": "On"}]
+        thinking = [
+            {"value": "low", "name": "Low"},
+            {"value": "high", "name": "High"},
+            {"value": "max", "name": "Max"},
+        ]
+    else:
+        thinking = [
+            {"value": "low", "name": "Low"},
+            {"value": "max", "name": "Max"},
+            {"value": "on", "name": "On"},
+        ]
     return [
         {
             "id": "model",

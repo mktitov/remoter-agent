@@ -59,7 +59,7 @@ fn driver_with_config() -> AcpDriver {
         plan_model: Some("kimi-code/k3".to_string()),
         plan_thinking: Some("max".to_string()),
         implement_model: Some("kimi-code/kimi-for-coding".to_string()),
-        implement_thinking: Some("on".to_string()),
+        implement_thinking: Some("high".to_string()),
         supervise_model: None,
         supervise_thinking: None,
         review_model: None,
@@ -266,12 +266,10 @@ async fn unsupported_opencode_effort_is_optional() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The fake agent mimics the real kimi CLI: the `thinking` choices depend on
-/// the current `model` — for `kimi-code/kimi-for-coding` only `on` is offered
-/// (console: Thinking On / Off (unsupported)). `on` is not among the initial
-/// `session/new` choices (low/high/max), so this only passes if the driver
-/// validates `thinking` against the option set refreshed by the
-/// `set_config_option(model)` response.
+/// The fake agent mimics Kimi 0.41: `kimi-code/kimi-for-coding` offers
+/// low/high/max. `high` is not among the synthetic default model's initial
+/// choices (low/max/on), so this only passes if the driver validates thinking
+/// against the option set refreshed by `set_config_option(model)`.
 #[tokio::test]
 async fn model_dependent_thinking_validates_against_refreshed_options() {
     let dir = test_dir("refresh");
@@ -285,14 +283,14 @@ async fn model_dependent_thinking_validates_against_refreshed_options() {
             vec![("FAKE_AGENT_CAPTURE".to_string(), capture.to_string_lossy().to_string())],
             vec![
                 ("model".to_string(), "kimi-code/kimi-for-coding".to_string()),
-                ("thinking".to_string(), "on".to_string()),
+                ("thinking".to_string(), "high".to_string()),
             ],
         ))
         .await
         .expect("run should succeed");
 
     assert_eq!(outcome.model.as_deref(), Some("kimi-code/kimi-for-coding"));
-    assert_eq!(outcome.thinking.as_deref(), Some("on"));
+    assert_eq!(outcome.thinking.as_deref(), Some("high"));
 
     // The model is set before thinking — the thinking value only exists once
     // the model switch has refreshed the advertised choices.
@@ -321,7 +319,7 @@ async fn thinking_value_dropped_by_model_switch_is_permanent() {
             vec![],
             vec![
                 ("model".to_string(), "kimi-code/kimi-for-coding".to_string()),
-                ("thinking".to_string(), "max".to_string()),
+                ("thinking".to_string(), "on".to_string()),
             ],
         ))
         .await
@@ -330,6 +328,32 @@ async fn thinking_value_dropped_by_model_switch_is_permanent() {
     assert!(matches!(err.source, DriverError::Permanent(_)), "{err}");
     assert!(err.to_string().contains("not a valid choice"), "{err}");
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn doctor_triage_defaults_match_refreshed_kimi_options() {
+    let dir = test_dir("doctor-default-config");
+    let defaults = remoter_agent::doctor_config::DoctorConfig::default();
+    let mut run_spec = spec(
+        &dir,
+        "doctor",
+        None,
+        vec![],
+        vec![
+            ("model".to_string(), defaults.triage_model.clone()),
+            ("thinking".to_string(), defaults.triage_thinking.clone()),
+        ],
+    );
+    run_spec.doctor = Some(remoter_agent::driver::DoctorRunOptions { read_only: true });
+
+    let outcome = driver()
+        .run(run_spec)
+        .await
+        .expect("Doctor defaults must match Kimi 0.41");
+
+    assert_eq!(outcome.model.as_deref(), Some(defaults.triage_model.as_str()));
+    assert_eq!(outcome.thinking.as_deref(), Some(defaults.triage_thinking.as_str()));
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -346,7 +370,7 @@ async fn implement_run_resumes_known_session() {
             vec![("FAKE_AGENT_CAPTURE".to_string(), capture.to_string_lossy().to_string())],
             vec![
                 ("model".to_string(), "kimi-code/kimi-for-coding".to_string()),
-                ("thinking".to_string(), "on".to_string()),
+                ("thinking".to_string(), "high".to_string()),
             ],
         ))
         .await

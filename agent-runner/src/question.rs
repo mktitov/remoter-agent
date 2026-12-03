@@ -768,7 +768,7 @@ async fn finish_cancelled(qc: &QuestionContext, started: &StartedQuestion, failu
 pub struct WorktreeSnapshot {
     head: String,
     symbolic_head: Vec<u8>,
-    local_refs: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    initial_local_refs: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     status: Vec<u8>,
     staged_diff: Vec<u8>,
     diff: Vec<u8>,
@@ -789,13 +789,51 @@ impl SnapshotBackup {
         loop {
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!("remoter-question-backup-{}-{id}", std::process::id()));
-            match std::fs::create_dir(&path) {
+            match create_snapshot_backup_dir(&path) {
                 Ok(()) => return Ok(Self { path }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(format!("create snapshot backup {}: {e}", path.display())),
             }
         }
     }
+}
+
+fn create_snapshot_backup_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn create_snapshot_backup_file(path: &Path) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map(drop)
+}
+
+#[cfg(unix)]
+fn worktree_file_mode(metadata: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn worktree_file_mode(_metadata: &std::fs::Metadata) -> u32 {
+    0
 }
 
 impl Drop for SnapshotBackup {
@@ -813,13 +851,13 @@ struct WorktreeFile {
     name: Vec<u8>,
     hash: [u8; 32],
     symlink: bool,
+    mode: u32,
 }
 
 impl PartialEq for WorktreeSnapshot {
     fn eq(&self, other: &Self) -> bool {
         self.head == other.head
             && self.symbolic_head == other.symbolic_head
-            && self.local_refs == other.local_refs
             && self.status == other.status
             && self.staged_diff == other.staged_diff
             && self.diff == other.diff
@@ -838,7 +876,7 @@ impl WorktreeSnapshot {
         let symbolic_head = git_output(cwd, &["symbolic-ref", "--quiet", "HEAD"])
             .await
             .unwrap_or_default();
-        let local_refs = local_branch_refs(cwd).await?;
+        let initial_local_refs = local_branch_refs(cwd).await?;
         let status = git_output(cwd, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]).await?;
         let staged_diff = git_output(cwd, &["diff", "--binary", "--cached", "HEAD"]).await?;
         let diff = git_output(cwd, &["diff", "--binary"]).await?;
@@ -859,19 +897,23 @@ impl WorktreeSnapshot {
                     .await
                     .map_err(|e| format!("read untracked file {}: {e}", path.display()))?
             };
-            tokio::fs::write(backup.path.join(untracked.len().to_string()), &contents)
+            let backup_path = backup.path.join(untracked.len().to_string());
+            create_snapshot_backup_file(&backup_path)
+                .map_err(|e| format!("create backup for untracked file {}: {e}", path.display()))?;
+            tokio::fs::write(&backup_path, &contents)
                 .await
                 .map_err(|e| format!("back up untracked file {}: {e}", path.display()))?;
             untracked.push(WorktreeFile {
                 name: name.to_vec(),
                 hash: Sha256::digest(&contents).into(),
                 symlink,
+                mode: worktree_file_mode(&metadata),
             });
         }
         Ok(Self {
             head: String::from_utf8_lossy(&head).trim().to_string(),
             symbolic_head,
-            local_refs,
+            initial_local_refs,
             status,
             staged_diff,
             diff,
@@ -884,24 +926,29 @@ impl WorktreeSnapshot {
         let symbolic_head = std::str::from_utf8(&self.symbolic_head)
             .map_err(|e| format!("original symbolic HEAD is not UTF-8: {e}"))?
             .trim();
+        let current_head = String::from_utf8_lossy(&git_output(cwd, &["rev-parse", "HEAD"]).await?)
+            .trim()
+            .to_string();
+        let current_symbolic_head = git_output(cwd, &["symbolic-ref", "--quiet", "HEAD"])
+            .await
+            .unwrap_or_default();
+        let current_symbolic_head = std::str::from_utf8(&current_symbolic_head)
+            .map_err(|e| format!("current symbolic HEAD is not UTF-8: {e}"))?
+            .trim();
+
         if symbolic_head.is_empty() {
-            git_output(cwd, &["update-ref", "--no-deref", "HEAD", &self.head]).await?;
+            git_output(cwd, &["update-ref", "--no-deref", "HEAD", &self.head, &current_head]).await?;
         } else {
-            git_output(cwd, &["update-ref", symbolic_head, &self.head]).await?;
+            if current_symbolic_head == symbolic_head && current_head != self.head {
+                git_output(cwd, &["update-ref", symbolic_head, &self.head, &current_head]).await?;
+            }
             git_output(cwd, &["symbolic-ref", "HEAD", symbolic_head]).await?;
         }
-
-        let current_refs = local_branch_refs(cwd).await?;
-        for name in current_refs.keys() {
-            if !self.local_refs.contains_key(name) {
-                let name = ref_name(name)?;
-                git_output(cwd, &["update-ref", "-d", name]).await?;
-            }
-        }
-        for (name, commit) in &self.local_refs {
-            let name = ref_name(name)?;
-            let commit = std::str::from_utf8(commit).map_err(|e| format!("branch {name} commit is not UTF-8: {e}"))?;
-            git_output(cwd, &["update-ref", name, commit]).await?;
+        if !current_symbolic_head.is_empty()
+            && current_symbolic_head != symbolic_head
+            && !self.initial_local_refs.contains_key(current_symbolic_head.as_bytes())
+        {
+            git_output(cwd, &["update-ref", "-d", current_symbolic_head, &current_head]).await?;
         }
 
         git_output(cwd, &["reset", "--hard", &self.head]).await?;
@@ -922,14 +969,12 @@ impl WorktreeSnapshot {
             let contents = tokio::fs::read(self.backup.path.join(index.to_string()))
                 .await
                 .map_err(|e| format!("read backup for {}: {e}", path.display()))?;
-            restore_untracked_file(&path, &contents, file.symlink)?;
+            restore_untracked_file(&path, &contents, file.symlink, file.mode)?;
         }
 
         let restored = Self::capture(cwd).await?;
         if restored != *self {
-            return Err(
-                "restored HEAD, branch refs, index, or worktree differs from the original snapshot".to_string(),
-            );
+            return Err("restored HEAD, index, or worktree differs from the original snapshot".to_string());
         }
         Ok(())
     }
@@ -952,10 +997,6 @@ async fn local_branch_refs(cwd: &Path) -> Result<std::collections::BTreeMap<Vec<
         refs.insert(name.to_vec(), commit.to_vec());
     }
     Ok(refs)
-}
-
-fn ref_name(name: &[u8]) -> Result<&str, String> {
-    std::str::from_utf8(name).map_err(|e| format!("local branch name is not UTF-8: {e}"))
 }
 
 #[cfg(unix)]
@@ -981,17 +1022,20 @@ fn path_to_bytes(path: &Path) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn restore_untracked_file(path: &Path, contents: &[u8], symlink: bool) -> Result<(), String> {
+fn restore_untracked_file(path: &Path, contents: &[u8], symlink: bool, mode: u32) -> Result<(), String> {
     if symlink {
         std::os::unix::fs::symlink(path_from_git_name(contents), path)
             .map_err(|e| format!("restore untracked symlink {}: {e}", path.display()))
     } else {
-        std::fs::write(path, contents).map_err(|e| format!("restore untracked file {}: {e}", path.display()))
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, contents).map_err(|e| format!("restore untracked file {}: {e}", path.display()))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("restore untracked file mode {}: {e}", path.display()))
     }
 }
 
 #[cfg(not(unix))]
-fn restore_untracked_file(path: &Path, contents: &[u8], symlink: bool) -> Result<(), String> {
+fn restore_untracked_file(path: &Path, contents: &[u8], symlink: bool, _mode: u32) -> Result<(), String> {
     if symlink {
         Err(format!(
             "cannot restore untracked symlink {} on this platform",
@@ -1448,6 +1492,82 @@ mod tests {
                 .trim()
                 .trim_start_matches("refs/heads/")
         );
+        assert!(
+            !std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(["show-ref", "--verify", "--quiet", "refs/heads/question-side-effect"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn snapshot_ignores_and_preserves_parallel_ticket_branch_updates() {
+        let dir = std::env::temp_dir().join(format!("remoter-question-parallel-refs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        init_repo(&dir);
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        let git_output = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_string()
+        };
+        let before = WorktreeSnapshot::capture(&dir).await.unwrap();
+        let tree = git_output(&["rev-parse", "HEAD^{tree}"]);
+        let commit = |parent: &str, message: &str| {
+            git_output(&[
+                "-c",
+                "user.email=test@remoter",
+                "-c",
+                "user.name=test",
+                "commit-tree",
+                &tree,
+                "-p",
+                parent,
+                "-m",
+                message,
+            ])
+        };
+
+        let other_v1 = commit(&before.head, "other ticket v1");
+        git(&["update-ref", "refs/heads/other-ticket", &other_v1]);
+        assert_eq!(before, WorktreeSnapshot::capture(&dir).await.unwrap());
+
+        std::fs::write(dir.join("tracked.txt"), "question commit\n").unwrap();
+        git(&["checkout", "-q", "-b", "question-side-effect"]);
+        git(&["add", "tracked.txt"]);
+        git(&[
+            "-c",
+            "user.email=test@remoter",
+            "-c",
+            "user.name=test",
+            "commit",
+            "-qm",
+            "question side effect",
+        ]);
+        let other_v2 = commit(&other_v1, "other ticket v2");
+        git(&["update-ref", "refs/heads/other-ticket", &other_v2, &other_v1]);
+        let other_new = commit(&other_v2, "other ticket new branch");
+        git(&["update-ref", "refs/heads/other-ticket-new", &other_new]);
+
+        before.restore(&dir).await.unwrap();
+
+        assert_eq!(before, WorktreeSnapshot::capture(&dir).await.unwrap());
+        assert_eq!(git_output(&["rev-parse", "refs/heads/other-ticket"]), other_v2);
+        assert_eq!(git_output(&["rev-parse", "refs/heads/other-ticket-new"]), other_new);
         assert!(
             !std::process::Command::new("git")
                 .current_dir(&dir)
@@ -2224,6 +2344,67 @@ mod tests {
         assert_ne!(before, created);
         std::fs::write(dir.join(".cache/answer.tmp"), "modified\n").unwrap();
         assert_ne!(created, WorktreeSnapshot::capture(&dir).await.unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_restores_untracked_modes_and_secures_backup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("remoter-question-file-modes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        init_repo(&dir);
+        std::fs::write(dir.join(".gitignore"), ".cache/\n").unwrap();
+        for args in [
+            vec!["add", ".gitignore"],
+            vec![
+                "-c",
+                "user.email=test@remoter",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "ignore cache",
+            ],
+        ] {
+            let status = std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let untracked = dir.join("untracked.txt");
+        let ignored = dir.join(".cache/secret.tmp");
+        std::fs::write(&untracked, "untracked\n").unwrap();
+        std::fs::create_dir(dir.join(".cache")).unwrap();
+        std::fs::write(&ignored, "secret\n").unwrap();
+        std::fs::set_permissions(&untracked, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&ignored, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = WorktreeSnapshot::capture(&dir).await.unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&before.backup.path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for entry in std::fs::read_dir(&before.backup.path).unwrap() {
+            assert_eq!(entry.unwrap().metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        std::fs::set_permissions(&untracked, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&ignored, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_ne!(before, WorktreeSnapshot::capture(&dir).await.unwrap());
+
+        before.restore(&dir).await.unwrap();
+
+        assert_eq!(
+            std::fs::metadata(&untracked).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::metadata(&ignored).unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(std::fs::read(&untracked).unwrap(), b"untracked\n");
+        assert_eq!(std::fs::read(&ignored).unwrap(), b"secret\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
