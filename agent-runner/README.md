@@ -172,13 +172,16 @@ container, or bwrap runtime without falling back to another execution mode. They
 use the `dev-agent-question` MCP role and deny all permission requests. Before
 starting the agent, the daemon snapshots the commit, symbolic HEAD, local branch
 refs, staged and unstaged tracked changes, and byte-for-byte untracked and
-ignored file contents (the rollback backup lives outside the worktree). After
-the driver exits, any unexpected change fails the answer and is rolled back
-before the terminal run update. The same guard runs after cancellation and
-cooperative daemon-shutdown cancellation, and restores the original branch and
-pre-existing dirty/index state rather than merely cleaning to `HEAD`. A rollback
-failure fails the question with both the rollback diagnostic and the original
-agent result. Terminal run updates retry transient backend failures.
+ignored file contents, then reproduces that state in a temporary shared-object
+clone with independent refs (the rollback backup lives outside the worktree).
+The agent runs only in this clone, so direct and checkout-driven ref changes
+cannot touch the shared ticket clone. After the driver exits, any unexpected
+change fails the answer and is rolled back inside the isolated worktree before
+the terminal run update; the clone is removed after that update. The same guard
+runs after cancellation and cooperative daemon-shutdown cancellation, and
+restores the original branch and pre-existing dirty/index state rather than
+merely cleaning to `HEAD`. A rollback failure fails the question with both the
+rollback diagnostic and the original agent result. Terminal run updates retry transient backend failures.
 Every poll reads each review ticket's question history and run rows, but reconciles
 only server-side `running` questions owned by this daemon. Ownership is persisted
 under `<workspace_root>/question-ownership`: a start-attempt marker is written

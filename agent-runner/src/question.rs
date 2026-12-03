@@ -314,8 +314,16 @@ pub async fn execute(qc: QuestionContext) {
         }
     };
 
-    let cwd = question_cwd(&qc);
-    let before = match WorktreeSnapshot::capture(&cwd).await {
+    let source_cwd = question_cwd(&qc);
+    let isolated = match QuestionWorktree::create(&source_cwd).await {
+        Ok(worktree) => worktree,
+        Err(e) => {
+            finish_failure(&qc, &started, format!("question worktree isolation: {e}"), None).await;
+            return;
+        }
+    };
+    let cwd = isolated.path.clone();
+    let before = match WorktreeSnapshot::capture_isolated(&cwd).await {
         Ok(snapshot) => snapshot,
         Err(e) => {
             finish_failure(&qc, &started, format!("worktree snapshot before question: {e}"), None).await;
@@ -331,7 +339,7 @@ pub async fn execute(qc: QuestionContext) {
     };
 
     let result = run_attempt(&qc, &started, &prepared, &cwd, &logger).await;
-    let after = WorktreeSnapshot::capture(&cwd).await;
+    let after = WorktreeSnapshot::capture_isolated(&cwd).await;
     let changed = match &after {
         Ok(after) => before.changed_since(after),
         Err(_) => true,
@@ -772,6 +780,7 @@ pub struct WorktreeSnapshot {
     head: String,
     symbolic_head: Vec<u8>,
     head_reflog: Vec<u8>,
+    isolated_refs: bool,
     initial_local_refs: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     status: Vec<u8>,
     staged_diff: Vec<u8>,
@@ -866,6 +875,7 @@ impl PartialEq for WorktreeSnapshot {
             && self.staged_diff == other.staged_diff
             && self.diff == other.diff
             && self.untracked == other.untracked
+            && (!(self.isolated_refs || other.isolated_refs) || self.initial_local_refs == other.initial_local_refs)
     }
 }
 
@@ -877,6 +887,14 @@ impl WorktreeSnapshot {
     }
 
     pub async fn capture(cwd: &Path) -> Result<Self, String> {
+        Self::capture_with_ref_isolation(cwd, false).await
+    }
+
+    async fn capture_isolated(cwd: &Path) -> Result<Self, String> {
+        Self::capture_with_ref_isolation(cwd, true).await
+    }
+
+    async fn capture_with_ref_isolation(cwd: &Path, isolated_refs: bool) -> Result<Self, String> {
         use sha2::{Digest, Sha256};
 
         let backup = SnapshotBackup::create()?;
@@ -923,6 +941,7 @@ impl WorktreeSnapshot {
             head: String::from_utf8_lossy(&head).trim().to_string(),
             symbolic_head,
             head_reflog,
+            isolated_refs,
             initial_local_refs,
             status,
             staged_diff,
@@ -956,6 +975,10 @@ impl WorktreeSnapshot {
         }
         if !current_symbolic_head.is_empty() {
             touched_refs.insert(current_symbolic_head.as_bytes().to_vec());
+        }
+        if self.isolated_refs {
+            touched_refs.extend(self.initial_local_refs.keys().cloned());
+            touched_refs.extend(current_refs.keys().cloned());
         }
         for line in new_reflog.split(|b| *b == b'\n') {
             let Some(movement) = line.strip_prefix(b"checkout: moving from ") else {
@@ -1013,6 +1036,15 @@ impl WorktreeSnapshot {
             git_output(cwd, &["update-ref", "-d", name_text, current_head]).await?;
         }
 
+        self.restore_worktree(cwd).await?;
+        let restored = Self::capture_with_ref_isolation(cwd, self.isolated_refs).await?;
+        if restored != *self {
+            return Err("restored HEAD, index, or worktree differs from the original snapshot".to_string());
+        }
+        Ok(())
+    }
+
+    async fn restore_worktree(&self, cwd: &Path) -> Result<(), String> {
         git_output(cwd, &["reset", "--hard", &self.head]).await?;
         git_output(cwd, &["clean", "-ffdx"]).await?;
         if !self.staged_diff.is_empty() {
@@ -1033,12 +1065,55 @@ impl WorktreeSnapshot {
                 .map_err(|e| format!("read backup for {}: {e}", path.display()))?;
             restore_untracked_file(&path, &contents, file.symlink, file.mode)?;
         }
-
-        let restored = Self::capture(cwd).await?;
-        if restored != *self {
-            return Err("restored HEAD, index, or worktree differs from the original snapshot".to_string());
-        }
         Ok(())
+    }
+}
+
+struct QuestionWorktree {
+    path: PathBuf,
+    _temp_dir: SnapshotBackup,
+}
+
+impl QuestionWorktree {
+    async fn create(source: &Path) -> Result<Self, String> {
+        let snapshot = WorktreeSnapshot::capture(source).await?;
+        let temp_dir = SnapshotBackup::create()?;
+        let path = temp_dir.path.join("worktree");
+        git_output(
+            source,
+            &[
+                "clone",
+                "--shared",
+                "--no-checkout",
+                &source.to_string_lossy(),
+                &path.to_string_lossy(),
+            ],
+        )
+        .await?;
+        for (name, commit) in &snapshot.initial_local_refs {
+            let name = std::str::from_utf8(name).map_err(|e| format!("branch name is not UTF-8: {e}"))?;
+            let commit =
+                std::str::from_utf8(commit).map_err(|e| format!("branch {name} snapshot commit is not UTF-8: {e}"))?;
+            git_output(&path, &["update-ref", name, commit]).await?;
+        }
+        let symbolic_head = std::str::from_utf8(&snapshot.symbolic_head)
+            .map_err(|e| format!("original symbolic HEAD is not UTF-8: {e}"))?
+            .trim();
+        if symbolic_head.is_empty() {
+            git_output(&path, &["update-ref", "--no-deref", "HEAD", &snapshot.head]).await?;
+        } else {
+            git_output(&path, &["update-ref", symbolic_head, &snapshot.head]).await?;
+            git_output(&path, &["symbolic-ref", "HEAD", symbolic_head]).await?;
+        }
+        snapshot.restore_worktree(&path).await?;
+        let cloned = WorktreeSnapshot::capture_isolated(&path).await?;
+        if cloned != snapshot {
+            return Err("isolated question worktree differs from the source snapshot".to_string());
+        }
+        Ok(Self {
+            path,
+            _temp_dir: temp_dir,
+        })
     }
 }
 
@@ -1880,6 +1955,83 @@ mod tests {
         assert_eq!(
             git_test_output(&dir, &["rev-parse", "refs/heads/second-ticket"]),
             before.head
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn isolated_snapshot_rolls_back_direct_new_branch_without_checkout() {
+        let dir = std::env::temp_dir().join(format!("remoter-question-direct-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        init_repo(&dir);
+        let isolated = QuestionWorktree::create(&dir).await.unwrap();
+        let before = WorktreeSnapshot::capture_isolated(&isolated.path).await.unwrap();
+
+        git_test(&isolated.path, &["branch", "question-side-effect"]);
+        git_test(&dir, &["branch", "parallel-ticket"]);
+        let after = WorktreeSnapshot::capture_isolated(&isolated.path).await.unwrap();
+        assert!(before.changed_since(&after));
+
+        before.restore(&isolated.path).await.unwrap();
+
+        assert_eq!(
+            before,
+            WorktreeSnapshot::capture_isolated(&isolated.path).await.unwrap()
+        );
+        for (cwd, branch, expected) in [
+            (&isolated.path, "question-side-effect", false),
+            (&dir, "question-side-effect", false),
+            (&dir, "parallel-ticket", true),
+        ] {
+            let exists = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(["show-ref", "--verify", "--quiet"])
+                .arg(format!("refs/heads/{branch}"))
+                .status()
+                .unwrap()
+                .success();
+            assert_eq!(exists, expected, "{branch} in {}", cwd.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn isolated_snapshot_rolls_back_direct_update_ref_without_checkout() {
+        let dir = std::env::temp_dir().join(format!("remoter-question-direct-update-ref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        init_repo(&dir);
+        git_test(&dir, &["branch", "other-ticket"]);
+        let isolated = QuestionWorktree::create(&dir).await.unwrap();
+        let before = WorktreeSnapshot::capture_isolated(&isolated.path).await.unwrap();
+        let third_v1 = commit_test_tree(&dir, &before.head, "third ticket v1");
+        git_test(&dir, &["update-ref", "refs/heads/third-ticket", &third_v1]);
+        let side_commit = commit_test_tree(&isolated.path, &before.head, "direct ref side effect");
+        git_test(
+            &isolated.path,
+            &["update-ref", "refs/heads/other-ticket", &side_commit, &before.head],
+        );
+        let third_v2 = commit_test_tree(&dir, &third_v1, "third ticket v2");
+        git_test(&dir, &["update-ref", "refs/heads/third-ticket", &third_v2, &third_v1]);
+
+        let after = WorktreeSnapshot::capture_isolated(&isolated.path).await.unwrap();
+        assert!(before.changed_since(&after));
+        before.restore(&isolated.path).await.unwrap();
+
+        assert_eq!(
+            before,
+            WorktreeSnapshot::capture_isolated(&isolated.path).await.unwrap()
+        );
+        assert_eq!(
+            git_test_output(&isolated.path, &["rev-parse", "refs/heads/other-ticket"]),
+            before.head
+        );
+        assert_eq!(
+            git_test_output(&dir, &["rev-parse", "refs/heads/other-ticket"]),
+            before.head
+        );
+        assert_eq!(
+            git_test_output(&dir, &["rev-parse", "refs/heads/third-ticket"]),
+            third_v2
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
