@@ -332,7 +332,10 @@ pub async fn execute(qc: QuestionContext) {
 
     let result = run_attempt(&qc, &started, &prepared, &cwd, &logger).await;
     let after = WorktreeSnapshot::capture(&cwd).await;
-    let changed = !after.as_ref().is_ok_and(|after| before == *after);
+    let changed = match &after {
+        Ok(after) => before.changed_since(after),
+        Err(_) => true,
+    };
     if changed && let Err(rollback) = before.restore(&cwd).await {
         let original = if qc.cancel.is_cancelled() {
             "question cancelled".to_string()
@@ -768,6 +771,7 @@ async fn finish_cancelled(qc: &QuestionContext, started: &StartedQuestion, failu
 pub struct WorktreeSnapshot {
     head: String,
     symbolic_head: Vec<u8>,
+    head_reflog: Vec<u8>,
     initial_local_refs: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     status: Vec<u8>,
     staged_diff: Vec<u8>,
@@ -868,6 +872,10 @@ impl PartialEq for WorktreeSnapshot {
 impl Eq for WorktreeSnapshot {}
 
 impl WorktreeSnapshot {
+    fn changed_since(&self, after: &Self) -> bool {
+        self != after || self.head_reflog != after.head_reflog
+    }
+
     pub async fn capture(cwd: &Path) -> Result<Self, String> {
         use sha2::{Digest, Sha256};
 
@@ -876,6 +884,7 @@ impl WorktreeSnapshot {
         let symbolic_head = git_output(cwd, &["symbolic-ref", "--quiet", "HEAD"])
             .await
             .unwrap_or_default();
+        let head_reflog = git_output(cwd, &["reflog", "show", "--format=%gs", "HEAD"]).await?;
         let initial_local_refs = local_branch_refs(cwd).await?;
         let status = git_output(cwd, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]).await?;
         let staged_diff = git_output(cwd, &["diff", "--binary", "--cached", "HEAD"]).await?;
@@ -913,6 +922,7 @@ impl WorktreeSnapshot {
         Ok(Self {
             head: String::from_utf8_lossy(&head).trim().to_string(),
             symbolic_head,
+            head_reflog,
             initial_local_refs,
             status,
             staged_diff,
@@ -935,30 +945,72 @@ impl WorktreeSnapshot {
         let current_symbolic_head = std::str::from_utf8(&current_symbolic_head)
             .map_err(|e| format!("current symbolic HEAD is not UTF-8: {e}"))?
             .trim();
+        let current_refs = local_branch_refs(cwd).await?;
+        let current_reflog = git_output(cwd, &["reflog", "show", "--format=%gs", "HEAD"]).await?;
+        let new_reflog = current_reflog
+            .strip_suffix(self.head_reflog.as_slice())
+            .ok_or_else(|| "HEAD reflog no longer contains the question snapshot history".to_string())?;
+        let mut touched_refs = std::collections::BTreeSet::new();
+        if !symbolic_head.is_empty() {
+            touched_refs.insert(symbolic_head.as_bytes().to_vec());
+        }
+        if !current_symbolic_head.is_empty() {
+            touched_refs.insert(current_symbolic_head.as_bytes().to_vec());
+        }
+        for line in new_reflog.split(|b| *b == b'\n') {
+            let Some(movement) = line.strip_prefix(b"checkout: moving from ") else {
+                continue;
+            };
+            let Some(separator) = movement.windows(4).position(|window| window == b" to ") else {
+                continue;
+            };
+            for name in [&movement[..separator], &movement[separator + 4..]] {
+                let full_name = if name.starts_with(b"refs/heads/") {
+                    name.to_vec()
+                } else {
+                    [b"refs/heads/".as_slice(), name].concat()
+                };
+                if current_refs.contains_key(&full_name) || self.initial_local_refs.contains_key(&full_name) {
+                    touched_refs.insert(full_name);
+                }
+            }
+        }
 
-        if !current_symbolic_head.is_empty()
-            && current_symbolic_head != symbolic_head
-            && let Some(initial_head) = self.initial_local_refs.get(current_symbolic_head.as_bytes())
-        {
+        for name in &touched_refs {
+            let Some(initial_head) = self.initial_local_refs.get(name) else {
+                continue;
+            };
+            let name_text = std::str::from_utf8(name).map_err(|e| format!("branch name is not UTF-8: {e}"))?;
             let initial_head = std::str::from_utf8(initial_head)
-                .map_err(|e| format!("branch {current_symbolic_head} snapshot commit is not UTF-8: {e}"))?;
-            if current_head != initial_head {
-                git_output(cwd, &["update-ref", current_symbolic_head, initial_head, &current_head]).await?;
+                .map_err(|e| format!("branch {name_text} snapshot commit is not UTF-8: {e}"))?;
+            match current_refs.get(name) {
+                Some(current_head) if current_head != initial_head.as_bytes() => {
+                    let current_head = std::str::from_utf8(current_head)
+                        .map_err(|e| format!("branch {name_text} current commit is not UTF-8: {e}"))?;
+                    git_output(cwd, &["update-ref", name_text, initial_head, current_head]).await?;
+                }
+                Some(_) => {}
+                None => {
+                    git_output(cwd, &["update-ref", name_text, initial_head, ""]).await?;
+                }
             }
         }
         if symbolic_head.is_empty() {
             git_output(cwd, &["update-ref", "--no-deref", "HEAD", &self.head, &current_head]).await?;
         } else {
-            if current_symbolic_head == symbolic_head && current_head != self.head {
-                git_output(cwd, &["update-ref", symbolic_head, &self.head, &current_head]).await?;
-            }
             git_output(cwd, &["symbolic-ref", "HEAD", symbolic_head]).await?;
         }
-        if !current_symbolic_head.is_empty()
-            && current_symbolic_head != symbolic_head
-            && !self.initial_local_refs.contains_key(current_symbolic_head.as_bytes())
-        {
-            git_output(cwd, &["update-ref", "-d", current_symbolic_head, &current_head]).await?;
+        for name in &touched_refs {
+            if self.initial_local_refs.contains_key(name) {
+                continue;
+            }
+            let Some(current_head) = current_refs.get(name) else {
+                continue;
+            };
+            let name_text = std::str::from_utf8(name).map_err(|e| format!("branch name is not UTF-8: {e}"))?;
+            let current_head = std::str::from_utf8(current_head)
+                .map_err(|e| format!("branch {name_text} current commit is not UTF-8: {e}"))?;
+            git_output(cwd, &["update-ref", "-d", name_text, current_head]).await?;
         }
 
         git_output(cwd, &["reset", "--hard", &self.head]).await?;
@@ -1655,6 +1707,183 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn git_test(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    fn git_test_output(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    fn commit_test_tree(dir: &Path, parent: &str, message: &str) -> String {
+        let tree = git_test_output(dir, &["rev-parse", "HEAD^{tree}"]);
+        git_test_output(
+            dir,
+            &[
+                "-c",
+                "user.email=test@remoter",
+                "-c",
+                "user.name=test",
+                "commit-tree",
+                &tree,
+                "-p",
+                parent,
+                "-m",
+                message,
+            ],
+        )
+    }
+
+    fn original_test_branch(snapshot: &WorktreeSnapshot) -> String {
+        String::from_utf8(snapshot.symbolic_head.clone())
+            .unwrap()
+            .trim()
+            .trim_start_matches("refs/heads/")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn snapshot_detects_new_branch_after_returning_to_original_head() {
+        let dir = std::env::temp_dir().join(format!("remoter-question-return-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        init_repo(&dir);
+        let before = WorktreeSnapshot::capture(&dir).await.unwrap();
+        let original = original_test_branch(&before);
+        git_test(&dir, &["checkout", "-q", "-b", "question-side-effect"]);
+        std::fs::write(dir.join("tracked.txt"), "question commit\n").unwrap();
+        git_test(&dir, &["add", "tracked.txt"]);
+        git_test(
+            &dir,
+            &[
+                "-c",
+                "user.email=test@remoter",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "question side effect",
+            ],
+        );
+        git_test(&dir, &["checkout", "-q", &original]);
+
+        let after = WorktreeSnapshot::capture(&dir).await.unwrap();
+        assert_eq!(before, after);
+        assert!(before.changed_since(&after));
+        before.restore(&dir).await.unwrap();
+
+        assert_eq!(before, WorktreeSnapshot::capture(&dir).await.unwrap());
+        assert!(
+            !std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(["show-ref", "--verify", "--quiet", "refs/heads/question-side-effect"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn snapshot_restores_preexisting_branch_after_returning_to_original_head() {
+        let dir = std::env::temp_dir().join(format!("remoter-question-return-existing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        init_repo(&dir);
+        git_test(&dir, &["branch", "second-ticket"]);
+        let before = WorktreeSnapshot::capture(&dir).await.unwrap();
+        let original = original_test_branch(&before);
+        let third_v1 = commit_test_tree(&dir, &before.head, "third ticket v1");
+        git_test(&dir, &["update-ref", "refs/heads/third-ticket", &third_v1]);
+        git_test(&dir, &["checkout", "-q", "second-ticket"]);
+        std::fs::write(dir.join("tracked.txt"), "question commit\n").unwrap();
+        git_test(&dir, &["add", "tracked.txt"]);
+        git_test(
+            &dir,
+            &[
+                "-c",
+                "user.email=test@remoter",
+                "-c",
+                "user.name=test",
+                "commit",
+                "-qm",
+                "question on existing branch",
+            ],
+        );
+        git_test(&dir, &["checkout", "-q", &original]);
+        let third_v2 = commit_test_tree(&dir, &third_v1, "third ticket v2");
+        git_test(&dir, &["update-ref", "refs/heads/third-ticket", &third_v2, &third_v1]);
+
+        let after = WorktreeSnapshot::capture(&dir).await.unwrap();
+        assert_eq!(before, after);
+        assert!(before.changed_since(&after));
+        before.restore(&dir).await.unwrap();
+
+        assert_eq!(before, WorktreeSnapshot::capture(&dir).await.unwrap());
+        assert_eq!(
+            git_test_output(&dir, &["rev-parse", "refs/heads/second-ticket"]),
+            before.head
+        );
+        assert_eq!(
+            git_test_output(&dir, &["rev-parse", "refs/heads/third-ticket"]),
+            third_v2
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn snapshot_restores_original_ref_changed_while_detached() {
+        let dir = std::env::temp_dir().join(format!("remoter-question-detached-ref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        init_repo(&dir);
+        let before = WorktreeSnapshot::capture(&dir).await.unwrap();
+        let original = original_test_branch(&before);
+        let original_ref = format!("refs/heads/{original}");
+        git_test(&dir, &["checkout", "-q", "--detach"]);
+        let side_commit = commit_test_tree(&dir, &before.head, "detached side effect");
+        git_test(&dir, &["update-ref", &original_ref, &side_commit, &before.head]);
+
+        before.restore(&dir).await.unwrap();
+
+        assert_eq!(before, WorktreeSnapshot::capture(&dir).await.unwrap());
+        assert_eq!(git_test_output(&dir, &["rev-parse", &original_ref]), before.head);
+        assert_eq!(git_test_output(&dir, &["symbolic-ref", "--short", "HEAD"]), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn snapshot_restores_original_ref_changed_while_other_branch_is_active() {
+        let dir = std::env::temp_dir().join(format!("remoter-question-other-head-ref-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        init_repo(&dir);
+        git_test(&dir, &["branch", "second-ticket"]);
+        let before = WorktreeSnapshot::capture(&dir).await.unwrap();
+        let original = original_test_branch(&before);
+        let original_ref = format!("refs/heads/{original}");
+        let side_commit = commit_test_tree(&dir, &before.head, "other branch side effect");
+        git_test(&dir, &["checkout", "-q", "second-ticket"]);
+        git_test(&dir, &["update-ref", &original_ref, &side_commit, &before.head]);
+
+        before.restore(&dir).await.unwrap();
+
+        assert_eq!(before, WorktreeSnapshot::capture(&dir).await.unwrap());
+        assert_eq!(git_test_output(&dir, &["rev-parse", &original_ref]), before.head);
+        assert_eq!(
+            git_test_output(&dir, &["rev-parse", "refs/heads/second-ticket"]),
+            before.head
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn test_context(api_url: &str, root: &Path, question: AgentQuestionDto) -> QuestionContext {
         let toml = format!(
             "api_url = \"{api_url}\"\nworkspace_root = \"{}\"\n[driver]\nkind = \"stub\"\n",
@@ -2124,8 +2353,8 @@ mod tests {
             execute(qc).await;
         }
 
-        assert_eq!(before, WorktreeSnapshot::capture(&worktree).await.unwrap());
         let calls = requests.lock().unwrap().clone();
+        assert_eq!(before, WorktreeSnapshot::capture(&worktree).await.unwrap(), "{calls:?}");
         let patch = calls.last().unwrap();
         assert!(patch.starts_with("PATCH /api/v1/agent-runs/40 "), "{patch}");
         let body = patch.split_once("\r\n\r\n").unwrap().1;
