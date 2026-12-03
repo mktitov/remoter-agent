@@ -1180,6 +1180,8 @@ impl Worker {
             prompt,
             kind: "doctor",
             resume_session,
+            fork_session: None,
+            fallback_prompt: None,
             branch: String::new(),
             env: vec![
                 ("CI".to_string(), "1".to_string()),
