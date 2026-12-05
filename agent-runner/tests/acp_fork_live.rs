@@ -53,6 +53,7 @@ fn spec(dir: &Path, kind: &'static str, prompt: &str) -> RunSpec {
         config_options: vec![],
         logger: remoter_agent::session_log::SessionLogger::noop(),
         phase_tx: None,
+        doctor: None,
     }
 }
 

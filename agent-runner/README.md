@@ -172,13 +172,16 @@ container, or bwrap runtime without falling back to another execution mode. They
 use the `dev-agent-question` MCP role and deny all permission requests. Before
 starting the agent, the daemon snapshots the commit, symbolic HEAD, local branch
 refs, staged and unstaged tracked changes, and byte-for-byte untracked and
-ignored file contents (the rollback backup lives outside the worktree). After
-the driver exits, any unexpected change fails the answer and is rolled back
-before the terminal run update. The same guard runs after cancellation and
-cooperative daemon-shutdown cancellation, and restores the original branch and
-pre-existing dirty/index state rather than merely cleaning to `HEAD`. A rollback
-failure fails the question with both the rollback diagnostic and the original
-agent result. Terminal run updates retry transient backend failures.
+ignored file contents, then reproduces that state in a temporary shared-object
+clone with independent refs (the rollback backup lives outside the worktree).
+The agent runs only in this clone, so direct and checkout-driven ref changes
+cannot touch the shared ticket clone. After the driver exits, any unexpected
+change fails the answer and is rolled back inside the isolated worktree before
+the terminal run update; the clone is removed after that update. The same guard
+runs after cancellation and cooperative daemon-shutdown cancellation, and
+restores the original branch and pre-existing dirty/index state rather than
+merely cleaning to `HEAD`. A rollback failure fails the question with both the
+rollback diagnostic and the original agent result. Terminal run updates retry transient backend failures.
 Every poll reads each review ticket's question history and run rows, but reconciles
 only server-side `running` questions owned by this daemon. Ownership is persisted
 under `<workspace_root>/question-ownership`: a start-attempt marker is written
@@ -211,6 +214,47 @@ user (a ticket is executable when its project has `repo_url` set, §4.4).
 The daemon talks to the backend over HTTP only. Which projects it works on is
 backend-owned metadata (`projects.repo_url` / `base_branch`, edited from the
 Flutter UI) — there is deliberately no project list in the TOML.
+
+## Agent Doctor
+
+Agent Doctor is an optional second ACP control loop for terminal implement-report
+problems, daemon `ERROR` events and terminal ACP errors. It is disabled by default.
+See the commented `[doctor]` section in `remoter-agent.toml` for the complete
+configuration. Enabling it requires all four daily budgets explicitly; there are
+no hidden budget defaults, and zero disables the corresponding stage. Triage and
+analysis model aliases must exist in `driver.kimi_config`.
+
+Report problems receive an `analyzing` placeholder before any model call and skip
+triage. Log events are normalized, deduplicated by fingerprint and triaged with
+the fast model. Deep analysis and remediation use the strong model and resume a
+per-finding ACP session. Every call checks its token bucket first; actual input +
+output usage is charged afterwards, while missing usage charges the configured
+conservative estimate. Queues, counters, sessions, in-flight calls and circuits
+are atomically persisted in `<workspace_root>/doctor-state.json`. A restart
+requeues interrupted analysis, charges its conservative estimate and resumes
+post-remediation verification read-only. UTC rollover resets only daily counters.
+
+Doctor write is independently disabled by default. Approved remediation runs for
+one round, in a continuing session, with transcript/progress reporting and a
+read-only verification analysis afterwards. Host mode supports only read-only
+analysis through the same enforced bwrap isolation as `execution.mode = "bwrap"`;
+host write is always rejected. `doctor.source_dir`, `driver.kimi_config` and every
+`doctor.read_only_paths` entry are mounted read-only. Approved paths must
+canonicalize under `allowed_write_roots` and may not overlap any of those protected
+paths in either direction, including a writable parent mount. Canonical paths and
+symlinks are revalidated immediately before launch. Host execution never falls
+back to an unsandboxed process. Container mode uses `doctor.container_image` and a
+dedicated container without project sidecars. Doctor sessions receive neither
+repository MCP configuration nor the daemon token, Docker socket or SSH agent.
+
+An unknown write result, timeout or restart during write opens the write circuit
+immediately and is never retried automatically. Closing it requires the human
+reset generation after transcript review. Analysis circuit cooldown permits one
+read-only half-open probe. Its `halfOpen` heartbeat must be acknowledged before
+the ACP call starts; success publishes `closed`, failure publishes `open`, and no
+second probe starts while the first is active or until a failed probe's next
+cooldown. Flood guard and blocked stages preserve queued and approved work and
+create deduplicated system findings for human action.
 
 ## The port contract (spec §5.8)
 

@@ -22,7 +22,8 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,6 +34,30 @@ const DEVENV_READY_TIMEOUT: Duration = Duration::from_secs(240);
 struct Tools {
     bwrap: PathBuf,
     slirp4netns: PathBuf,
+}
+
+struct MarkerDriver {
+    calls: Arc<AtomicUsize>,
+    marker: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl remoter_agent::driver::AgentDriver for MarkerDriver {
+    async fn run(
+        &self,
+        _spec: remoter_agent::driver::RunSpec,
+    ) -> Result<remoter_agent::driver::RunOutcome, remoter_agent::driver::RunFailure> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        fs::write(&self.marker, "model was called").unwrap();
+        Ok(remoter_agent::driver::RunOutcome {
+            session_id: None,
+            text: String::new(),
+            input_tokens: Some(0),
+            output_tokens: Some(0),
+            model: None,
+            thinking: None,
+        })
+    }
 }
 
 struct TestDir {
@@ -65,6 +90,9 @@ impl TestDir {
             devenv,
             retain: Vec::new(),
             env: run_env(249),
+            doctor: false,
+            writable_paths: Vec::new(),
+            read_only_paths: Vec::new(),
         }
     }
 }
@@ -82,6 +110,9 @@ struct LaunchSpec {
     devenv: bool,
     retain: Vec<String>,
     env: Vec<(String, String)>,
+    doctor: bool,
+    writable_paths: Vec<PathBuf>,
+    read_only_paths: Vec<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -393,6 +424,90 @@ git log -1 --format='%an <%ae>'
     assert_eq!(String::from_utf8_lossy(&count.stdout).trim(), "1");
 }
 
+#[tokio::test]
+#[ignore = "real NixOS bwrap launcher with an isolated question clone"]
+async fn isolated_question_clone_uses_private_git_and_read_only_alternates() {
+    let Some(mut tools) = prerequisites("isolated_question_clone_uses_private_git_and_read_only_alternates") else {
+        return;
+    };
+    if !has_tools(
+        "isolated_question_clone_uses_private_git_and_read_only_alternates",
+        &["git"],
+    ) {
+        return;
+    }
+    let dir = TestDir::new("question-clone");
+    let python = find_tool("python3").unwrap();
+    let slirp = dir.path.join("slirp-readiness.py");
+    fs::write(
+        &slirp,
+        format!(
+            "#!{}\nimport os, sys, time\nready = next(int(arg.split('=', 1)[1]) for arg in sys.argv if arg.startswith('--ready-fd='))\nos.write(ready, b'1')\nwhile True: time.sleep(3600)\n",
+            python.display()
+        ),
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&slirp).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    fs::set_permissions(&slirp, permissions).unwrap();
+    tools.slirp4netns = slirp;
+    let mut spec = dir.launch_spec("run", false);
+    let source = spec.worktree.clone();
+    let workspace_root = spec.state_root.parent().unwrap().to_path_buf();
+    fs::write(source.join("tracked.txt"), "before\n").unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "tracked.txt"],
+        vec![
+            "-c",
+            "user.email=test@remoter",
+            "-c",
+            "user.name=test",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    ] {
+        let status = Command::new("git").current_dir(&source).args(args).status().unwrap();
+        assert!(status.success());
+    }
+    let isolated = remoter_agent::question::QuestionWorktree::create(&source, &workspace_root, 249, 40)
+        .await
+        .unwrap();
+    spec.worktree = isolated.path().to_path_buf();
+    let script = r#"set -eu
+git rev-parse --verify HEAD
+test -f .git/objects/info/alternates
+objects=$(cat .git/objects/info/alternates)
+test -d "$objects"
+if printf 'forbidden\n' > "$objects/remoter-question-bwrap-forbidden" 2>/dev/null; then
+    echo 'shared object store was writable' >&2
+    exit 1
+fi
+git branch question-bwrap-side-effect
+git rev-parse --verify refs/heads/question-bwrap-side-effect
+"#;
+    run_launch(&tools, &spec, "/bin/sh", strings(&["-c", script]), "question-clone").wait_success();
+
+    let branch = Command::new("git")
+        .current_dir(isolated.path())
+        .args(["rev-parse", "refs/heads/question-bwrap-side-effect"])
+        .output()
+        .unwrap();
+    assert!(branch.status.success(), "private question ref is missing: {branch:?}");
+    let source_branch = Command::new("git")
+        .current_dir(&source)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/question-bwrap-side-effect",
+        ])
+        .status()
+        .unwrap();
+    assert!(!source_branch.success(), "question ref leaked into the source clone");
+}
+
 #[test]
 #[ignore = "real Nix GC integration; roots a late-started store executable"]
 fn late_started_store_executable_has_per_run_gc_root() {
@@ -702,10 +817,7 @@ fn prerequisites(test: &str) -> Option<Tools> {
             "/nix/var/nix/daemon-socket/socket",
             !Path::new("/nix/var/nix/daemon-socket/socket").exists(),
         ),
-        (
-            "/etc/ssl/certs/ca-bundle.crt",
-            !Path::new("/etc/ssl/certs/ca-bundle.crt").is_file(),
-        ),
+        ("CA bundle in /nix/store", remoter_agent::bwrap::ca_bundle().is_err()),
     ]
     .into_iter()
     .filter_map(|(name, missing)| missing.then_some(name))
@@ -743,6 +855,259 @@ fn project_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
 }
 
+#[test]
+#[ignore = "real NixOS Doctor sandbox integration — run manually"]
+fn doctor_sandbox_has_scoped_writes_and_no_credentials() {
+    let Some(tools) = prerequisites("doctor_sandbox_has_scoped_writes_and_no_credentials") else {
+        return;
+    };
+    let dir = TestDir::new("doctor-sandbox");
+    let mut spec = dir.launch_spec("run", false);
+    let approved = dir.path.join("approved");
+    let kimi_config = dir.path.join("kimi-config.toml");
+    let reference = dir.path.join("reference");
+    let daemon_token = dir.path.join("daemon-token");
+    let ssh_socket = dir.path.join("ssh-agent.sock");
+    let docker_socket = dir.path.join("docker.sock");
+    fs::create_dir_all(&approved).unwrap();
+    fs::create_dir_all(&reference).unwrap();
+    fs::write(&kimi_config, "daemon model config").unwrap();
+    fs::write(reference.join("pinned.txt"), "reference").unwrap();
+    fs::write(&daemon_token, "must not be visible").unwrap();
+    let _ssh_agent = std::os::unix::net::UnixListener::bind(&ssh_socket).unwrap();
+    let _docker_daemon = std::os::unix::net::UnixListener::bind(&docker_socket).unwrap();
+    spec.doctor = true;
+    spec.writable_paths = vec![approved.clone()];
+    spec.read_only_paths = vec![kimi_config.clone(), reference.clone()];
+    spec.env.extend([
+        ("REMOTER_AGENT_TOKEN".to_string(), "must-not-leak".to_string()),
+        ("SSH_AUTH_SOCK".to_string(), ssh_socket.to_string_lossy().into_owned()),
+        ("DOCKER_HOST".to_string(), format!("unix://{}", docker_socket.display())),
+    ]);
+    let script = r#"
+set -eu
+worktree=$1
+approved=$2
+daemon_token=$3
+kimi_config=$4
+reference=$5
+ssh_socket=$6
+docker_socket=$7
+printf 'approved-write\n' > "$approved/result"
+for target in "$worktree/forbidden" "$kimi_config" "$reference/forbidden"; do
+    if printf 'forbidden\n' > "$target" 2>/dev/null; then
+        echo "read-only or unapproved path was writable: $target" >&2
+        exit 1
+    fi
+done
+test ! -e "$daemon_token"
+test ! -e "$ssh_socket"
+test ! -e "$docker_socket"
+test ! -S /var/run/docker.sock
+test -z "${REMOTER_AGENT_TOKEN:-}${REMOTER_API_URL:-}${SSH_AUTH_SOCK:-}${DOCKER_HOST:-}"
+"#;
+    let output = run_launch(
+        &tools,
+        &spec,
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            script.to_string(),
+            "doctor-test".to_string(),
+            spec.worktree.to_string_lossy().into_owned(),
+            approved.to_string_lossy().into_owned(),
+            daemon_token.to_string_lossy().into_owned(),
+            kimi_config.to_string_lossy().into_owned(),
+            reference.to_string_lossy().into_owned(),
+            ssh_socket.to_string_lossy().into_owned(),
+            docker_socket.to_string_lossy().into_owned(),
+        ],
+        "doctor-sandbox",
+    )
+    .wait();
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        output.stdout,
+        output.stderr
+    );
+    assert_eq!(fs::read_to_string(approved.join("result")).unwrap(), "approved-write\n");
+    assert_eq!(fs::read_to_string(&kimi_config).unwrap(), "daemon model config");
+    assert_eq!(fs::read_to_string(reference.join("pinned.txt")).unwrap(), "reference");
+    assert!(!spec.worktree.join("forbidden").exists());
+    assert!(!reference.join("forbidden").exists());
+}
+
+#[tokio::test]
+#[ignore = "real NixOS Doctor host-write guard integration — run manually"]
+async fn doctor_host_write_is_rejected_before_any_model_process() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path, path_regex},
+    };
+
+    if prerequisites("doctor_host_write_is_rejected_before_any_model_process").is_none() {
+        return;
+    }
+    let server = MockServer::start().await;
+    let dir = TestDir::new("doctor-host-write");
+    let spec = dir.launch_spec("run", false);
+    let approved = dir.path.join("approved");
+    let marker = approved.join("model-called");
+    let kimi_config = dir.path.join("kimi-config.toml");
+    let mcp_command = dir.path.join("remoter-mcp");
+    fs::create_dir_all(&approved).unwrap();
+    fs::write(
+        &kimi_config,
+        "triage_model = \"kimi-code/kimi-for-coding\"\nanalysis_model = \"kimi-code/k3\"\n",
+    )
+    .unwrap();
+    fs::write(&mcp_command, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut permissions = fs::metadata(&mcp_command).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    fs::set_permissions(&mcp_command, permissions).unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agent/diagnostic-findings"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+            "id": 41,
+            "fingerprint": "finding-fp",
+            "source": "report",
+            "status": "needsAction",
+            "title": "repair",
+            "sourceExcerpt": "failure",
+            "occurrences": 1,
+            "evidence": {"samples": []},
+            "analysisPending": true
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agent/diagnostic-findings/finding-fp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 41,
+            "fingerprint": "finding-fp",
+            "source": "report",
+            "status": "needsAction",
+            "title": "repair",
+            "sourceExcerpt": "failure",
+            "occurrences": 1,
+            "evidence": {"samples": []}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/agent/doctor-controls"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path("/api/v1/agent/doctor-status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "analysisCircuit": "closed"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex("^/api/v1/agent/diagnostic-findings/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": 41,
+            "fingerprint": "blocked"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/agent/diagnostic-actions/claim-next"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "action": {
+                "id": 31,
+                "findingId": 41,
+                "kind": "daemonOperation",
+                "round": 0,
+                "payload": {"objective": "repair", "risk": "low"},
+                "approvedWritablePaths": [approved.to_string_lossy()]
+            },
+            "attempt": {"id": 51, "actionId": 31, "attempt": 1, "status": "running"},
+            "claimToken": "lease-token"
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/agent/diagnostic-actions/claim-next"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/agent/diagnostic-attempts/51/finish"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::Value::Null))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let toml = format!(
+        "api_url = \"{}\"\nworkspace_root = \"{}\"\n\n[execution]\nmode = \"host\"\n\n[doctor]\nenabled = true\nwrite_enabled = true\nsource_dir = \"{}\"\nallowed_write_roots = [\"{}\"]\ntriage_daily_token_budget = 0\nanalysis_daily_token_budget = 0\nremediation_daily_token_budget = 100\ndaily_write_round_budget = 1\n\n[driver]\nkind = \"kimi-acp\"\nkimi_config = \"{}\"\nremoter_mcp_command = \"{}\"",
+        server.uri(),
+        dir.path.display(),
+        spec.worktree.display(),
+        dir.path.display(),
+        kimi_config.display(),
+        mcp_command.display(),
+    );
+    let config = Arc::new(remoter_agent::config::Config::from_toml_str(&toml, Some("token".to_string())).unwrap());
+    let log_store = remoter_agent::logstore::LogStore::new(&remoter_agent::config::LogsConfig {
+        dir: Some(dir.path.join("logs")),
+        retention_days: 7,
+    })
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let driver = MarkerDriver {
+        calls: calls.clone(),
+        marker: marker.clone(),
+    };
+    let handle = remoter_agent::doctor::DoctorHandle::start(
+        config,
+        remoter_agent::client::RemoterClient::new(&server.uri(), "token", None),
+        Arc::new(driver),
+        log_store,
+    )
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if server
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| request.url.path() == "/api/v1/agent/diagnostic-attempts/51/finish")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    handle.shutdown().await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "host write reached the model driver");
+    assert!(!marker.exists(), "host fallback created the model marker");
+    let requests = server.received_requests().await.unwrap();
+    let finish = requests
+        .iter()
+        .find(|request| request.url.path() == "/api/v1/agent/diagnostic-attempts/51/finish")
+        .unwrap();
+    let finish: serde_json::Value = serde_json::from_slice(&finish.body).unwrap();
+    assert_eq!(finish["status"], "failed");
+    assert!(
+        finish["resultError"]
+            .as_str()
+            .unwrap()
+            .contains("host write is forbidden"),
+        "{finish}"
+    );
+}
+
 fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_string()).collect()
 }
@@ -765,6 +1130,15 @@ fn launcher_command(tools: &Tools, spec: &LaunchSpec, program: &str, args: Vec<S
         .arg(if spec.devenv { "1" } else { "0" });
     for program in &spec.retain {
         command.arg("--retain").arg(program);
+    }
+    if spec.doctor {
+        command.arg("--doctor");
+        for path in &spec.writable_paths {
+            command.arg("--rw-mount").arg(path);
+        }
+        for path in &spec.read_only_paths {
+            command.arg("--ro-mount").arg(path);
+        }
     }
     for (key, value) in &spec.env {
         command.arg("--env").arg(format!("{key}={value}"));

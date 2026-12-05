@@ -59,7 +59,7 @@ fn driver_with_config() -> AcpDriver {
         plan_model: Some("kimi-code/k3".to_string()),
         plan_thinking: Some("max".to_string()),
         implement_model: Some("kimi-code/kimi-for-coding".to_string()),
-        implement_thinking: Some("on".to_string()),
+        implement_thinking: Some("high".to_string()),
         supervise_model: None,
         supervise_thinking: None,
         review_model: None,
@@ -93,6 +93,7 @@ fn spec(
         config_options,
         logger: remoter_agent::session_log::SessionLogger::noop(),
         phase_tx: None,
+        doctor: None,
     }
 }
 
@@ -265,12 +266,10 @@ async fn unsupported_opencode_effort_is_optional() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The fake agent mimics the real kimi CLI: the `thinking` choices depend on
-/// the current `model` — for `kimi-code/kimi-for-coding` only `on` is offered
-/// (console: Thinking On / Off (unsupported)). `on` is not among the initial
-/// `session/new` choices (low/high/max), so this only passes if the driver
-/// validates `thinking` against the option set refreshed by the
-/// `set_config_option(model)` response.
+/// The fake agent mimics Kimi 0.41: `kimi-code/kimi-for-coding` offers
+/// low/high/max. `high` is not among the synthetic default model's initial
+/// choices (low/max/on), so this only passes if the driver validates thinking
+/// against the option set refreshed by `set_config_option(model)`.
 #[tokio::test]
 async fn model_dependent_thinking_validates_against_refreshed_options() {
     let dir = test_dir("refresh");
@@ -284,14 +283,14 @@ async fn model_dependent_thinking_validates_against_refreshed_options() {
             vec![("FAKE_AGENT_CAPTURE".to_string(), capture.to_string_lossy().to_string())],
             vec![
                 ("model".to_string(), "kimi-code/kimi-for-coding".to_string()),
-                ("thinking".to_string(), "on".to_string()),
+                ("thinking".to_string(), "high".to_string()),
             ],
         ))
         .await
         .expect("run should succeed");
 
     assert_eq!(outcome.model.as_deref(), Some("kimi-code/kimi-for-coding"));
-    assert_eq!(outcome.thinking.as_deref(), Some("on"));
+    assert_eq!(outcome.thinking.as_deref(), Some("high"));
 
     // The model is set before thinking — the thinking value only exists once
     // the model switch has refreshed the advertised choices.
@@ -320,7 +319,7 @@ async fn thinking_value_dropped_by_model_switch_is_permanent() {
             vec![],
             vec![
                 ("model".to_string(), "kimi-code/kimi-for-coding".to_string()),
-                ("thinking".to_string(), "max".to_string()),
+                ("thinking".to_string(), "on".to_string()),
             ],
         ))
         .await
@@ -329,6 +328,32 @@ async fn thinking_value_dropped_by_model_switch_is_permanent() {
     assert!(matches!(err.source, DriverError::Permanent(_)), "{err}");
     assert!(err.to_string().contains("not a valid choice"), "{err}");
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn doctor_triage_defaults_match_refreshed_kimi_options() {
+    let dir = test_dir("doctor-default-config");
+    let defaults = remoter_agent::doctor_config::DoctorConfig::default();
+    let mut run_spec = spec(
+        &dir,
+        "doctor",
+        None,
+        vec![],
+        vec![
+            ("model".to_string(), defaults.triage_model.clone()),
+            ("thinking".to_string(), defaults.triage_thinking.clone()),
+        ],
+    );
+    run_spec.doctor = Some(remoter_agent::driver::DoctorRunOptions { read_only: true });
+
+    let outcome = driver()
+        .run(run_spec)
+        .await
+        .expect("Doctor defaults must match Kimi 0.41");
+
+    assert_eq!(outcome.model.as_deref(), Some(defaults.triage_model.as_str()));
+    assert_eq!(outcome.thinking.as_deref(), Some(defaults.triage_thinking.as_str()));
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -345,7 +370,7 @@ async fn implement_run_resumes_known_session() {
             vec![("FAKE_AGENT_CAPTURE".to_string(), capture.to_string_lossy().to_string())],
             vec![
                 ("model".to_string(), "kimi-code/kimi-for-coding".to_string()),
-                ("thinking".to_string(), "on".to_string()),
+                ("thinking".to_string(), "high".to_string()),
             ],
         ))
         .await
@@ -383,6 +408,30 @@ async fn unknown_session_falls_back_to_fresh_session() {
     assert!(events.iter().any(|e| e.get("session_resume").is_some()));
     assert!(events.iter().any(|e| e.get("session_new").is_some()));
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn doctor_write_resume_failure_never_starts_fresh_session() {
+    let dir = test_dir("doctor-write-resume-failure");
+    let capture = dir.join("capture.jsonl");
+    let mut run_spec = spec(
+        &dir,
+        "doctor",
+        Some("gone-session".to_string()),
+        vec![("FAKE_AGENT_CAPTURE".to_string(), capture.to_string_lossy().to_string())],
+        vec![],
+    );
+    run_spec.doctor = Some(remoter_agent::driver::DoctorRunOptions { read_only: false });
+    let error = driver().run(run_spec).await.unwrap_err();
+    assert!(matches!(error.source, DriverError::Transient(_)), "{error}");
+    let events = read_capture(&capture);
+    assert!(events.iter().any(|event| event.get("session_resume").is_some()));
+    assert!(
+        events.iter().all(|event| event.get("session_new").is_none()),
+        "{events:?}"
+    );
+    assert!(events.iter().all(|event| event.get("prompt").is_none()), "{events:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -426,6 +475,42 @@ async fn resumed_session_prompt_failure_falls_back_to_fresh() {
     // session, then the successful one on the fresh session.
     assert_eq!(events.iter().filter(|e| e.get("prompt").is_some()).count(), 2);
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn doctor_write_prompt_failure_never_retries_on_a_fresh_session() {
+    let dir = test_dir("doctor-write-no-retry");
+    let capture = dir.join("capture.jsonl");
+    let mut run_spec = spec(
+        &dir,
+        "doctor",
+        Some("known-session".to_string()),
+        vec![
+            ("FAKE_AGENT_CAPTURE".to_string(), capture.to_string_lossy().to_string()),
+            (
+                "FAKE_AGENT_FAIL_PROMPT_ON_SESSION".to_string(),
+                "known-session".to_string(),
+            ),
+        ],
+        vec![],
+    );
+    run_spec.doctor = Some(remoter_agent::driver::DoctorRunOptions { read_only: false });
+    let error = driver().run(run_spec).await.unwrap_err();
+    assert!(matches!(error.source, DriverError::Permanent(_)), "{error}");
+    let events = read_capture(&capture);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.get("prompt_failed").is_some())
+            .count(),
+        1
+    );
+    assert_eq!(events.iter().filter(|event| event.get("prompt").is_some()).count(), 1);
+    assert!(
+        events.iter().all(|event| event.get("session_new").is_none()),
+        "{events:?}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -791,6 +876,30 @@ async fn dropped_run_future_kills_the_agent_process() {
 }
 
 #[tokio::test]
+async fn doctor_read_only_turn_has_no_mcp_or_token_and_denies_permissions() {
+    let dir = test_dir("doctor-read-only");
+    let capture = dir.join("capture.jsonl");
+    let mut spec = spec(
+        &dir,
+        "doctor",
+        None,
+        vec![("FAKE_AGENT_CAPTURE".to_string(), capture.to_string_lossy().into_owned())],
+        vec![],
+    );
+    spec.doctor = Some(remoter_agent::driver::DoctorRunOptions { read_only: true });
+    driver().run(spec).await.unwrap();
+    let events = read_capture(&capture);
+    let new = events.iter().find(|event| event.get("session_new").is_some()).unwrap();
+    assert!(new["session_new"]["mcpServers"].as_array().unwrap().is_empty());
+    let permission = events.iter().find(|event| event.get("permission").is_some()).unwrap();
+    assert!(
+        permission["permission"].to_string().contains("cancelled"),
+        "{permission}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
 async fn container_question_uses_question_role_and_rolls_back_recording_writes_and_commit() {
     use remoter_agent::question::WorktreeSnapshot;
     use remoter_agent::workspace::{ContainerExec, ExecEnv};
@@ -881,6 +990,7 @@ os.execvpe(args[i], args[i:], os.environ)
         container: "recording-container".to_string(),
         work_dir: PathBuf::from("/work"),
         devenv: false,
+        doctor: false,
         sessions_dir: dir.join("sessions"),
         api_url: "http://host.docker.internal:8181".to_string(),
     });
@@ -908,6 +1018,93 @@ os.execvpe(args[i], args[i:], os.environ)
     assert!(!dir.join("untracked.txt").exists());
     assert!(!dir.join(".cache/question.tmp").exists());
     assert!(!capture.exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn fake_acp_remediation_corrects_commands_then_requires_approval_and_verifies() {
+    let dir = test_dir("doctor-remediation");
+    let capture = dir.join("capture.jsonl");
+    let mut remediation = spec(
+        &dir,
+        "doctor",
+        None,
+        vec![
+            ("FAKE_AGENT_CAPTURE".to_string(), capture.to_string_lossy().into_owned()),
+            ("FAKE_AGENT_RESUME_ANY".to_string(), "1".to_string()),
+            (
+                "FAKE_AGENT_RESPONSE".to_string(),
+                "command exited 1; corrected the command; verification passed".to_string(),
+            ),
+        ],
+        vec![],
+    );
+    remediation.doctor = Some(remoter_agent::driver::DoctorRunOptions { read_only: false });
+    let first = driver().run(remediation).await.unwrap();
+    assert_eq!(first.session_id.as_deref(), Some("sess-1"));
+    assert!(first.text.contains("corrected the command"));
+
+    let next_action = serde_json::json!({
+        "outcome":"needsAction",
+        "actions":[{
+            "key":"second-round","kind":"daemonOperation","title":"Second round",
+            "objective":"finish","proposedCommands":["verify"],
+            "expectedOutcome":"done","verificationPlan":"run checks","risk":"low",
+            "writablePaths":[],"timeoutSecs":60
+        }]
+    });
+    let mut approval = spec(
+        &dir,
+        "doctor",
+        first.session_id.clone(),
+        vec![
+            ("FAKE_AGENT_CAPTURE".to_string(), capture.to_string_lossy().into_owned()),
+            ("FAKE_AGENT_RESUME_ANY".to_string(), "1".to_string()),
+            ("FAKE_AGENT_RESPONSE".to_string(), next_action.to_string()),
+            ("FAKE_AGENT_SKIP_CALLBACKS".to_string(), "1".to_string()),
+        ],
+        vec![],
+    );
+    approval.doctor = Some(remoter_agent::driver::DoctorRunOptions { read_only: true });
+    let second = driver().run(approval).await.unwrap();
+    let parsed = remoter_agent::doctor::model::parse_analysis(&second.text).unwrap();
+    assert_eq!(
+        parsed.outcome,
+        remoter_agent::doctor::model::AnalysisOutcome::NeedsAction
+    );
+    assert_eq!(parsed.actions.len(), 1);
+
+    let resolved = serde_json::json!({
+        "outcome":"resolved",
+        "verificationEvidence":{"checks":["corrected command passed"]}
+    });
+    let mut verification = spec(
+        &dir,
+        "doctor",
+        second.session_id.clone(),
+        vec![
+            ("FAKE_AGENT_CAPTURE".to_string(), capture.to_string_lossy().into_owned()),
+            ("FAKE_AGENT_RESUME_ANY".to_string(), "1".to_string()),
+            ("FAKE_AGENT_RESPONSE".to_string(), resolved.to_string()),
+            ("FAKE_AGENT_SKIP_CALLBACKS".to_string(), "1".to_string()),
+        ],
+        vec![],
+    );
+    verification.doctor = Some(remoter_agent::driver::DoctorRunOptions { read_only: true });
+    let third = driver().run(verification).await.unwrap();
+    assert_eq!(
+        remoter_agent::doctor::model::parse_analysis(&third.text)
+            .unwrap()
+            .outcome,
+        remoter_agent::doctor::model::AnalysisOutcome::Resolved
+    );
+    let events = read_capture(&capture);
+    assert!(events.iter().any(|event| event["session_resume"] == "sess-1"));
+    assert!(events.iter().any(|event| {
+        event["response"]
+            .as_str()
+            .is_some_and(|text| text.contains("command exited 1"))
+    }));
     std::fs::remove_dir_all(&dir).ok();
 }
 

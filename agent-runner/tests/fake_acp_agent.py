@@ -58,6 +58,9 @@ quota = os.environ.get("FAKE_AGENT_QUOTA") == "1"
 exit_on_prompt = os.environ.get("FAKE_AGENT_EXIT_ON_PROMPT") == "1"
 empty = os.environ.get("FAKE_AGENT_EMPTY") == "1"
 no_allow = os.environ.get("FAKE_AGENT_NO_ALLOW") == "1"
+response_text = os.environ.get("FAKE_AGENT_RESPONSE")
+skip_callbacks = os.environ.get("FAKE_AGENT_SKIP_CALLBACKS") == "1"
+resume_any = os.environ.get("FAKE_AGENT_RESUME_ANY") == "1"
 no_fork = os.environ.get("FAKE_AGENT_NO_FORK") == "1"
 echo_context = os.environ.get("FAKE_AGENT_ECHO_CONTEXT") == "1"
 mutate_worktree = os.environ.get("FAKE_AGENT_MUTATE_WORKTREE") == "1"
@@ -72,19 +75,25 @@ if pidfile:
 
 # Config options advertised by this fake agent. The driver is expected to call
 # `session/set_config_option` for any per-kind model/thinking configuration.
-# Like the real kimi CLI, the `thinking` choices depend on the current model:
-# `kimi-code/kimi-for-coding` accepts only "on" (console: On / Off unsupported).
+# Like the real kimi CLI, the `thinking` choices depend on the current model.
+# Kimi 0.41 offers low/high/max for `kimi-code/kimi-for-coding`. The synthetic
+# default model offers low/max/on so tests can prove refreshed options are used.
 current_model = "default-model"
 
 
 def config_options():
-    thinking = [
-        {"value": "low", "name": "Low"},
-        {"value": "high", "name": "High"},
-        {"value": "max", "name": "Max"},
-    ]
     if current_model == "kimi-code/kimi-for-coding":
-        thinking = [{"value": "on", "name": "On"}]
+        thinking = [
+            {"value": "low", "name": "Low"},
+            {"value": "high", "name": "High"},
+            {"value": "max", "name": "Max"},
+        ]
+    else:
+        thinking = [
+            {"value": "low", "name": "Low"},
+            {"value": "max", "name": "Max"},
+            {"value": "on", "name": "On"},
+        ]
     return [
         {
             "id": "model",
@@ -163,7 +172,9 @@ def mutate_question_worktree():
 def finish_turn(prompt_msg):
     mutate_question_worktree()
     sid = prompt_msg["params"]["sessionId"]
-    reply = "world"
+    if response_text is not None:
+        record({"response": response_text})
+    reply = response_text if response_text is not None else "world"
     if echo_context:
         markers = re.findall(r"SECRET-[A-Za-z0-9-]+", "\n".join(histories.get(sid, [])))
         reply = markers[-1] if markers else "NO_CONTEXT"
@@ -266,7 +277,7 @@ for line in sys.stdin:
     elif method == "session/resume":
         sid = msg["params"].get("sessionId")
         record({"session_resume": sid})
-        if sid in histories:
+        if sid == "known-session" or resume_any or sid in histories:
             send({"jsonrpc": "2.0", "id": msg["id"], "result": {
                 "configOptions": config_options(),
             }})
@@ -320,6 +331,9 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": msg["id"],
                   "error": {"code": -32603,
                             "message": "400 total message size exceeds limit"}})
+            continue
+        if skip_callbacks:
+            finish_turn(msg)
             continue
         if not empty and not echo_context:
             chunk(sid, "Hello, ")

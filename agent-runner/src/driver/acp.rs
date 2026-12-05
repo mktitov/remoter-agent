@@ -113,22 +113,26 @@ impl AgentDriver for AcpDriver {
             "question" => RunKind::Question,
             _ => RunKind::Implement,
         };
-        let mcp_servers = mcp::merged_mcp_servers(
-            &spec.cwd,
-            &self.remoter_mcp_command,
-            // Container mode: remoter-mcp runs inside the container, so the
-            // loopback API URL is rewritten to host.docker.internal.
-            match &spec.exec {
-                workspace::ExecEnv::Container(c) => &c.api_url,
-                workspace::ExecEnv::Bwrap(c) => &c.api_url,
-                workspace::ExecEnv::Host { .. } => &self.api_url,
-            },
-            &self.token,
-            self.workspace_id,
-            kind,
-            spec.task_id,
-            &spec.exec,
-        );
+        let mcp_servers = if spec.doctor.is_some() {
+            Vec::new()
+        } else {
+            mcp::merged_mcp_servers(
+                &spec.cwd,
+                &self.remoter_mcp_command,
+                // Container mode: remoter-mcp runs inside the container, so the
+                // loopback API URL is rewritten to host.docker.internal.
+                match &spec.exec {
+                    workspace::ExecEnv::Container(c) => &c.api_url,
+                    workspace::ExecEnv::Bwrap(c) => &c.api_url,
+                    workspace::ExecEnv::Host { .. } => &self.api_url,
+                },
+                &self.token,
+                self.workspace_id,
+                kind,
+                spec.task_id,
+                &spec.exec,
+            )
+        };
         let transport = ByteStreams::new(stdin, stdout);
 
         let updates = capture.clone();
@@ -168,6 +172,8 @@ impl AgentDriver for AcpDriver {
         let activity_for_notify = activity.clone();
         let activity_for_permission = activity.clone();
         let activity_for_elicitation = activity.clone();
+        let doctor_read_only = spec.doctor.is_some_and(|options| options.read_only);
+        let doctor_write = spec.doctor.is_some_and(|options| !options.read_only);
 
         // Log both forms before setup can fail; only one is sent, depending on
         // the fork capability negotiated below.
@@ -191,15 +197,19 @@ impl AgentDriver for AcpDriver {
             .on_receive_request(
                 async move |request: RequestPermissionRequest, responder, _cx| {
                     activity_for_permission.store(now_secs(), Ordering::Relaxed);
-                    // Question turns are answer-only. Deny every tool
-                    // permission, including reads whose arguments could hide a
-                    // mutation; other run kinds keep the existing allow-option
-                    // policy.
-                    if read_only {
+                    // Question and read-only Doctor turns are answer-only. Deny
+                    // every tool permission, including reads whose arguments
+                    // could hide a mutation; other run kinds keep the existing
+                    // allow-option policy.
+                    if read_only || doctor_read_only {
                         return responder.respond(RequestPermissionResponse::new(
                             RequestPermissionOutcome::Cancelled,
                         ));
                     }
+                    // Auto-approve every permission request (spec §5.5) — but only
+                    // via an allow option. An agent that offers none gets the
+                    // request cancelled; blindly picking the first option could
+                    // select a reject and silently stall the run.
                     let option = request
                         .options
                         .iter()
@@ -286,6 +296,7 @@ impl AgentDriver for AcpDriver {
                                 resumed = true;
                                 (SessionId::from(id), adv)
                             }
+                            Err(e) if doctor_write => return Err(e),
                             Err(e) => {
                                 tracing::warn!(session_id = %id, error = %e, "session resume failed; starting fresh");
                                 new_session(&cx, &cwd, &mcp_servers).await?
@@ -324,7 +335,7 @@ impl AgentDriver for AcpDriver {
                 };
                 let response = match cx.send_request(prompt_request(session_id.clone())).block_task().await {
                     Ok(response) => response,
-                    Err(e) if resumed => {
+                    Err(e) if resumed && !doctor_write => {
                         // A resume can succeed while the session is already too
                         // big for the provider: the first prompt then dies on
                         // compaction / context-limit (task 11: a ~60 MB session
@@ -489,7 +500,8 @@ impl AgentDriver for AcpDriver {
                 // A remoter-mcp startup failure leaves the agent with no
                 // mcp__remoter__* tools for the whole session; surface that in
                 // the run log instead of degrading silently.
-                if kimi_usage_enabled
+                if spec.doctor.is_none()
+                    && kimi_usage_enabled
                     && let Some(dir) = sessions_dir_after.as_deref()
                     && kimi_usage::session_has_remoter_tools(dir, &sid) == Some(false)
                 {
@@ -600,7 +612,7 @@ async fn stall_watchdog(
         limit_secs = stall_idle.as_secs(),
         "ACP turn stalled; sending session/cancel"
     );
-    logger.log_error(format!(
+    logger.log_retryable_error(format!(
         "stalled after {idle}s idle (limit {}s) — sending session/cancel",
         stall_idle.as_secs()
     ));
@@ -668,8 +680,8 @@ async fn resume_session(
 /// daemon is misconfigured relative to the agent CLI version.
 ///
 /// Option choices can depend on options set earlier in the same loop (kimi:
-/// the `thinking` select's values change with the selected `model` — e.g.
-/// `kimi-code/kimi-for-coding` accepts only `on`). Each successful
+/// the `thinking` select's values change with the selected `model`; Kimi 0.41
+/// offers `low`/`high`/`max` for `kimi-code/kimi-for-coding`). Each successful
 /// `set_config_option` response carries the full refreshed option set, so
 /// subsequent options are validated against that, not the initial snapshot.
 async fn apply_config_options(
@@ -795,6 +807,17 @@ fn spawn_agent(
 > {
     let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut cmd = workspace::wrap_command(&spec.cwd, &spec.exec, program, &args_ref, &spec.env);
+    if spec.doctor.is_some() && !matches!(&spec.exec, workspace::ExecEnv::Container(_)) {
+        for key in [
+            "REMOTER_AGENT_TOKEN",
+            "REMOTER_TOKEN",
+            "REMOTER_API_URL",
+            "SSH_AUTH_SOCK",
+            "DOCKER_HOST",
+        ] {
+            cmd.env_remove(key);
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

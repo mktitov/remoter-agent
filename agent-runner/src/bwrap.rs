@@ -53,6 +53,9 @@ struct LaunchOptions {
     state_root: PathBuf,
     worktree: PathBuf,
     devenv: bool,
+    doctor: bool,
+    rw_mounts: Vec<PathBuf>,
+    ro_mounts: Vec<PathBuf>,
     retain: Vec<String>,
     env: Vec<(String, String)>,
     command: Vec<String>,
@@ -442,6 +445,9 @@ fn parse_args(args: &[String]) -> anyhow::Result<LaunchOptions> {
     let mut state_root = None;
     let mut worktree = None;
     let mut devenv = None;
+    let mut doctor = false;
+    let mut rw_mounts = Vec::new();
+    let mut ro_mounts = Vec::new();
     let mut retain = Vec::new();
     let mut environment = Vec::new();
     let mut index = 0;
@@ -454,6 +460,22 @@ fn parse_args(args: &[String]) -> anyhow::Result<LaunchOptions> {
             break &args[index..];
         }
         let option = argument.as_str();
+        if option == "--doctor" {
+            doctor = true;
+            index += 1;
+            continue;
+        }
+        if matches!(option, "--rw-mount" | "--ro-mount") {
+            let path = PathBuf::from(option_value(args, index, option)?);
+            require_absolute(&path, "Doctor mount")?;
+            if option == "--rw-mount" {
+                rw_mounts.push(path);
+            } else {
+                ro_mounts.push(path);
+            }
+            index += 2;
+            continue;
+        }
         if option == "--retain" {
             retain.push(option_value(args, index, option)?.to_string());
             index += 2;
@@ -511,6 +533,9 @@ fn parse_args(args: &[String]) -> anyhow::Result<LaunchOptions> {
         state_root,
         worktree,
         devenv,
+        doctor,
+        rw_mounts,
+        ro_mounts,
         retain,
         env: environment,
         command: command.to_vec(),
@@ -526,6 +551,8 @@ fn option_value<'a>(args: &'a [String], index: usize, option: &str) -> anyhow::R
             | "--state-root"
             | "--worktree"
             | "--devenv"
+            | "--rw-mount"
+            | "--ro-mount"
             | "--retain"
             | "--env"
     ) {
@@ -563,6 +590,55 @@ fn prepare_launch_paths(options: &mut LaunchOptions) -> anyhow::Result<()> {
         .with_context(|| format!("create agent home {}", options.agent_home.display()))?;
     fs::create_dir_all(&options.state_root)
         .with_context(|| format!("create state root {}", options.state_root.display()))?;
+    for path in options.rw_mounts.iter().chain(&options.ro_mounts) {
+        if !path.exists() {
+            bail!("Doctor mount {} does not exist", path.display());
+        }
+    }
+    let mut read_only_mounts = if options.doctor {
+        vec![
+            options
+                .worktree
+                .canonicalize()
+                .context("canonicalize Doctor worktree")?,
+        ]
+    } else {
+        Vec::new()
+    };
+    for path in &options.ro_mounts {
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("canonicalize Doctor read-only mount {}", path.display()))?;
+        if canonical != *path {
+            bail!(
+                "Doctor read-only mount {} changed target to {} before launch",
+                path.display(),
+                canonical.display()
+            );
+        }
+        read_only_mounts.push(canonical);
+    }
+    for path in &options.rw_mounts {
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("canonicalize Doctor writable mount {}", path.display()))?;
+        if canonical != *path {
+            bail!(
+                "Doctor writable mount {} changed target to {} after approval",
+                path.display(),
+                canonical.display()
+            );
+        }
+        if read_only_mounts
+            .iter()
+            .any(|read_only| canonical.starts_with(read_only) || read_only.starts_with(&canonical))
+        {
+            bail!(
+                "Doctor writable mount {} overlaps a read-only mount",
+                canonical.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -620,7 +696,14 @@ fn merge_supplied_env(base: Vec<(String, String)>, supplied: &[(String, String)]
 fn forbidden_env(key: &str) -> bool {
     matches!(
         key,
-        "REMOTER_TOKEN" | "REMOTER_CONTAINER" | "REMOTER_AGENT_PORT_BASE" | "DATABASE_URL"
+        "REMOTER_TOKEN"
+            | "REMOTER_AGENT_TOKEN"
+            | "REMOTER_API_URL"
+            | "SSH_AUTH_SOCK"
+            | "DOCKER_HOST"
+            | "REMOTER_CONTAINER"
+            | "REMOTER_AGENT_PORT_BASE"
+            | "DATABASE_URL"
     ) || key.ends_with("_DATABASE_URL")
 }
 
@@ -650,14 +733,27 @@ fn write_run_files(options: &LaunchOptions, run_dir: &Path) -> anyhow::Result<()
     Ok(())
 }
 
-fn ca_bundle() -> anyhow::Result<PathBuf> {
-    let cert = Path::new(CA_BUNDLE)
-        .canonicalize()
-        .context("resolve the system CA bundle")?;
-    if !cert.is_file() || !cert.starts_with("/nix/store") {
-        bail!("a CA bundle in /nix/store is required");
+pub fn ca_bundle() -> anyhow::Result<PathBuf> {
+    for candidate in [CA_BUNDLE, DART_CA_BUNDLE, "/etc/ssl/certs/ca-certificates.crt"] {
+        if let Ok(cert) = Path::new(candidate).canonicalize()
+            && cert.is_file()
+            && cert.starts_with("/nix/store")
+        {
+            return Ok(cert);
+        }
     }
-    Ok(cert)
+    let mut candidates = fs::read_dir("/nix/store")
+        .context("scan /nix/store for a CA bundle")?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_name().to_string_lossy().contains("cacert"))
+        .map(|entry| entry.path().join("etc/ssl/certs/ca-bundle.crt"))
+        .filter(|path| path.is_file())
+        .collect::<Vec<_>>();
+    candidates.sort();
+    candidates
+        .into_iter()
+        .next()
+        .context("a CA bundle in /nix/store is required (install nixpkgs#cacert)")
 }
 
 fn resolve_store_shell() -> anyhow::Result<PathBuf> {
@@ -817,7 +913,7 @@ fn bwrap_arguments(
         Path::new(NIX_DAEMON_SOCKET),
         true,
     );
-    mounts.bind(&mut args, &options.worktree, &options.worktree, true);
+    mounts.bind(&mut args, &options.worktree, &options.worktree, !options.doctor);
     args.extend([
         "--symlink".to_string(),
         options.worktree.to_string_lossy().into_owned(),
@@ -842,7 +938,15 @@ fn bwrap_arguments(
     ] {
         mounts.bind(&mut args, &run_dir.join(name), Path::new(destination), false);
     }
-    add_git_mounts(options, &mut args, &mut mounts)?;
+    for path in &options.rw_mounts {
+        mounts.bind(&mut args, path, path, true);
+    }
+    for path in &options.ro_mounts {
+        mounts.bind(&mut args, path, path, false);
+    }
+    if !options.doctor {
+        add_git_mounts(options, &mut args, &mut mounts)?;
+    }
     append_path_mounts(
         &mut args,
         &mut mounts,
@@ -891,6 +995,7 @@ struct TrustedGit {
     gitdir: PathBuf,
     common: PathBuf,
     common_alias: PathBuf,
+    read_only: Vec<(PathBuf, PathBuf)>,
 }
 
 fn add_git_mounts(options: &LaunchOptions, args: &mut Vec<String>, mounts: &mut Mounts) -> anyhow::Result<()> {
@@ -957,17 +1062,26 @@ fn trusted_main_git(
     let components: Vec<&OsStr> = relative.components().map(|component| component.as_os_str()).collect();
     let [project, leaf] = components.as_slice() else {
         bail!(
-            "main worktree {} does not match p<ID>/wt-<task> or p<ID>/repo",
+            "main worktree {} does not match p<ID>/wt-<task>, p<ID>/repo, or p<ID>/question-<run>",
             worktree.display()
         );
     };
     if !valid_layout_component(project, "p") {
         bail!("main worktree {} has an invalid project directory", worktree.display());
     }
+    if valid_question_component(leaf) {
+        let gitdir = worktree.join(".git");
+        return Ok(TrustedGit {
+            read_only: trusted_question_alternates(&worktree, workspace_root, workspace_alias)?,
+            common_alias: workspace_alias.join(relative).join(".git"),
+            common: gitdir.clone(),
+            gitdir,
+        });
+    }
     let central = *leaf == OsStr::new("repo");
     if !central && !valid_layout_component(leaf, "wt-") {
         bail!(
-            "main worktree {} does not match p<ID>/wt-<task> or p<ID>/repo",
+            "main worktree {} does not match p<ID>/wt-<task>, p<ID>/repo, or p<ID>/question-<run>",
             worktree.display()
         );
     }
@@ -982,7 +1096,63 @@ fn trusted_main_git(
         gitdir,
         common,
         common_alias,
+        read_only: Vec::new(),
     })
+}
+
+fn valid_question_component(component: &OsStr) -> bool {
+    component
+        .to_str()
+        .and_then(|component| component.strip_prefix("question-"))
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit() || byte == b'-'))
+}
+
+fn trusted_question_alternates(
+    worktree: &Path,
+    workspace_root: &Path,
+    workspace_alias: &Path,
+) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+    let objects = worktree.join(".git/objects");
+    let path = objects.join("info/alternates");
+    let contents = match fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    let mut mounts = Vec::new();
+    for line in contents.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let supplied = PathBuf::from(line);
+        let absolute = if supplied.is_absolute() {
+            supplied
+        } else {
+            objects.join(supplied)
+        };
+        let canonical = absolute
+            .canonicalize()
+            .with_context(|| format!("resolve question alternate object store {}", absolute.display()))?;
+        canonical.strip_prefix(workspace_root).with_context(|| {
+            format!(
+                "question alternate object store {} is outside trusted workspace {}",
+                canonical.display(),
+                workspace_root.display()
+            )
+        })?;
+        if canonical.file_name() != Some(OsStr::new("objects"))
+            || canonical.parent().and_then(Path::file_name) != Some(OsStr::new(".git"))
+            || !canonical.is_dir()
+        {
+            bail!("question alternate {} is not a Git object store", canonical.display());
+        }
+        if absolute != canonical && !absolute.starts_with(workspace_alias) {
+            bail!(
+                "question alternate object store alias {} is outside trusted workspace {}",
+                absolute.display(),
+                workspace_alias.display()
+            );
+        }
+        mounts.push((canonical, absolute));
+    }
+    Ok(mounts)
 }
 
 fn trusted_reference_git(
@@ -1021,6 +1191,7 @@ fn trusted_reference_git(
             gitdir,
             common,
             common_alias,
+            read_only: Vec::new(),
         },
         workspace_alias.join(relative),
     ))
@@ -1118,6 +1289,10 @@ fn validate_git_metadata(worktree: &Path, expected: &TrustedGit) -> anyhow::Resu
 fn bind_validated_git(args: &mut Vec<String>, mounts: &mut Mounts, git: &TrustedGit, writable: bool) {
     mounts.bind(args, &git.common, &git.common, writable);
     mounts.bind(args, &git.common, &git.common_alias, writable);
+    for (source, destination) in &git.read_only {
+        mounts.bind(args, source, source, false);
+        mounts.bind(args, source, destination, false);
+    }
 }
 
 fn append_path_mounts<I>(args: &mut Vec<String>, mounts: &mut Mounts, entries: I)
@@ -1607,6 +1782,48 @@ mod tests {
     }
 
     #[test]
+    fn mounts_standalone_question_clone_and_read_only_alternates() {
+        let root = scratch("question-clone");
+        let mut parsed = trusted_options(&root);
+        let source = parsed.worktree.clone();
+        let status = std::process::Command::new("git")
+            .current_dir(&source)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let clone = root.join("p1/question-40-1-0");
+        let status = std::process::Command::new("git")
+            .args(["clone", "--shared", "--no-checkout"])
+            .arg(&source)
+            .arg(&clone)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        parsed.worktree = clone.clone();
+
+        let args = bwrap_arguments(
+            &parsed,
+            &root.join("run"),
+            Path::new("/nix/store/ca"),
+            Path::new("/nix/store/bash"),
+            Path::new("/nix/store/env"),
+            10,
+            11,
+        )
+        .unwrap();
+
+        let clone_git = clone.join(".git");
+        let source_objects = source.join(".git/objects");
+        assert!(has_bind(&args, "--bind", &clone_git, &clone_git));
+        assert!(has_bind(&args, "--ro-bind", &source_objects, &source_objects));
+        assert!(!has_bind(&args, "--bind", &source_objects, &source_objects));
+        let source_git = source.join(".git");
+        assert!(!has_bind(&args, "--bind", &source_git, &source_git));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn git_mounts_reject_untrusted_gitdir_and_commondir() {
         let root = scratch("malicious-git");
         let parsed = trusted_options(&root);
@@ -1657,6 +1874,20 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("outside trusted workspace"), "{error:#}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn doctor_writable_mount_rechecks_canonical_target_at_launch() {
+        let root = scratch("doctor-mount-swap");
+        let mut parsed = trusted_options(&root);
+        let approved = root.join("approved");
+        fs::create_dir(&approved).unwrap();
+        parsed.rw_mounts = vec![approved.canonicalize().unwrap()];
+        fs::remove_dir(&approved).unwrap();
+        symlink("/etc", &approved).unwrap();
+        let error = prepare_launch_paths(&mut parsed).unwrap_err();
+        assert!(error.to_string().contains("changed target"), "{error:#}");
         fs::remove_dir_all(root).unwrap();
     }
 

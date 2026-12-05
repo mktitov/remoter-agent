@@ -7,7 +7,7 @@ use remoter_agent::{
     claim::Daemon,
     client::RemoterClient,
     config::Config,
-    driver, events, logs,
+    doctor, driver, events, logs,
     logstore::LogStore,
     sync::{PrFeedbackSync, PrMergeableSync},
 };
@@ -80,20 +80,26 @@ async fn main() -> anyhow::Result<()> {
         config.stall_idle_secs,
         config.stall_grace_secs,
     )?;
-    let mut daemon = Daemon::new(config.clone(), client, driver, log_store.clone());
-
-    // Best-effort log shipper: batches the queue to `POST /agent-logs`.
-    tokio::spawn(logs::run_shipper(
-        log_rx,
-        RemoterClient::new(&config.api_url, &config.token, config.workspace_id),
-    ));
+    let doctor_client = client.clone();
+    let doctor_driver = driver.clone();
+    let mut daemon =
+        Daemon::new(config.clone(), client, driver, log_store.clone()).with_doctor(doctor::DoctorHandle::disabled());
 
     // Retries transient backend outages forever; fatal on a human token or a
     // non-transient HTTP error (spec §5.1/§5.7).
     daemon.validate_token().await?;
 
-    // Finish orphan `running` rows from a previous process (spec §5.7).
+    // Finish orphan `running` rows and runtimes before Doctor can start a write.
     daemon.reconcile().await;
+    let doctor = doctor::DoctorHandle::start(config.clone(), doctor_client, doctor_driver, log_store.clone())?;
+    daemon = daemon.with_doctor(doctor.clone());
+
+    // Best-effort log shipper: batches the queue to `POST /agent-logs`.
+    tokio::spawn(logs::run_shipper_with_doctor(
+        log_rx,
+        RemoterClient::new(&config.api_url, &config.token, config.workspace_id),
+        Some(doctor.clone()),
+    ));
 
     let staging_handle = daemon.staging_handle();
     let interval = std::time::Duration::from_secs(config.poll_interval_secs);
@@ -143,5 +149,6 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     daemon.shutdown().await;
+    doctor.shutdown().await;
     Ok(())
 }
